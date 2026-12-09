@@ -4,15 +4,16 @@
 // consensus - asks for consensus from the network on all the iptabs present (async function needs to wait until the consensus has been gathered)
 // synchronize - this works to update the file data for the node by syncing to all other nodes, this is done per node and files may not be at the current state the user is writing
 //
-#include <asm-generic/socket.h>
+#include "network.h"
 #include <netinet/in.h>
-#include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <arpa/inet.h>
-#include <sys/socket.h>
 
 #define UDP_PORT 9999
 
@@ -40,6 +41,84 @@ void get_local_ip(char *ip_buffer, size_t buffer_len) {
 
     close(temp_sock);
     strncpy(ip_buffer, "127.0.0.1", buffer_len);
+}
+
+int udp_ext_create_socket(uint16_t bind_port, int timeout_ms) {
+    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sockfd < 0) return -1;
+
+    int broadcast_enable = 1;
+    if (setsockopt(sockfd, SOL_SOCKET, SO_BROADCAST, &broadcast_enable, sizeof(broadcast_enable)) < 0) {
+        close(sockfd);
+        return -1;
+    }
+    if (timeout_ms > 0) {
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    if (bind_port > 0) {
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(bind_port);
+
+        if (bind(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            close(sockfd);
+            return -1;
+        }
+    }
+    return sockfd;
+}
+
+ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, uint16_t seq_num, const void *data, uint16_t data_len) {
+    if (data_len > MAX_PAYLOAD_LEN) return -1;
+    udp_ext_packet_t pkt = {0};
+    pkt.header.magic       = htonl(UDP_EXT_MAGIC);
+    pkt.header.version     = UDP_EXT_VERSION;
+    pkt.header.msg_type    = msg_type;
+    pkt.header.seq_num     = htons(seq_num);
+    pkt.header.payload_len = htons(data_len);
+
+    if (data && data_len > 0) {
+        memcpy(pkt.payload, data, data_len);
+    }
+
+    struct sockaddr_in bcast_addr = {0};
+    bcast_addr.sin_family = AF_INET;
+    bcast_addr.sin_port = htons(dest_port);
+    bcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+    size_t total_len = sizeof(udp_ext_header_t) + data_len;
+    return sendto(sockfd, &pkt, total_len, 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
+}
+
+ssize_t udp_ext_receive(int sockfd, udp_ext_packet_t *out_packet, struct sockaddr_in *sender_addr) {
+    socklen_t addr_len = sizeof(struct sockaddr_in);
+    ssize_t recv_len = recvfrom(sockfd, out_packet, sizeof(udp_ext_packet_t), 0, (struct sockaddr *)sender_addr, &addr_len);
+    if (recv_len < (ssize_t)sizeof(udp_ext_header_t)) {
+        return -1;
+    }
+    if (ntohl(out_packet->header.magic != UDP_EXT_MAGIC)) {
+        return -2; // ignoring unrelated traffic
+    }
+    out_packet->header.seq_num = ntohs(out_packet->header.seq_num);
+    out_packet->header.payload_len = ntohs(out_packet->header.payload_len);
+
+    return out_packet->header.payload_len;
+}
+
+void broadcast() {
+    // this consist of the action that is done when a broadcast occurs
+    // a hearbeat is sent to the entire network
+}
+
+void recv_action(udp_ext_packet_t *out_packet) {
+    // this consist of the action that is done when a broadcast occurs
+    // this allows for the network to be able to perform the action of adding the new IP to the IPTab and updating the IPTab by calling a function inside the node hence allowing the node to discover each other clearly for future connections
+    // there can be various actions here
+    // sync -> this sends a small version number alongside sync that helps the network ignore the broadcase in case 
 }
 
 int main() {
