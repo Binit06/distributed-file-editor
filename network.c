@@ -49,13 +49,13 @@ int main() {
     socklen_t tcp_len = sizeof(tcp_addr);
 
     if ((udp_fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
-        printf("UDP connetino failed");
+        printf("[fail] UDP connection failed");
         exit(EXIT_FAILURE);
     }
 
     int broadcast = 1;
     if (setsockopt(udp_fd, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast)) < 0) {
-        printf("setsockopt broadcast failed");
+        printf("[fail] setsockopt broadcast failed");
         close(udp_fd);
         exit(EXIT_FAILURE);
     }
@@ -66,14 +66,14 @@ int main() {
     udp_addr.sin_port = htons(UDP_PORT);
 
     if (bind(udp_fd, (const struct sockaddr *)&udp_addr, sizeof(udp_addr)) < 0) {
-        printf("udp bind failed");
+        printf("[fail] udp bind failed");
         close(udp_fd);
         exit(EXIT_FAILURE);
     }
-    printf("udp socket bound at port %d\n", UDP_PORT);
+    printf("[ok] udp socket bound at port %d\n", UDP_PORT);
 
-    if ((tcp_fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
-        printf("tcp socket creation failed");
+    if ((tcp_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
+        printf("[fail] tcp socket creation failed");
         close(udp_fd);
         exit(EXIT_FAILURE);
     }
@@ -83,15 +83,15 @@ int main() {
     tcp_addr.sin_addr.s_addr = htonl(INADDR_ANY);
     tcp_addr.sin_port = htons(0); // assign a random available port
     
-    if (bind(tcp_fd, (const struct sockaddr*)&tcp_addr, sizeof(tcp_addr)) < 0) {
-        printf("tcp bind failed");
-        close(tcp_fd);
+    if (bind(tcp_fd, (const struct sockaddr *)&tcp_addr, sizeof(tcp_addr)) < 0) {
+        printf("[fail] tcp bind failed");
         close(udp_fd);
+        close(tcp_fd);
         exit(EXIT_FAILURE);
     }
 
     if (getsockname(tcp_fd, (struct sockaddr*)&tcp_addr, &tcp_len) < 0) {
-        printf("tcp get sockname failed");
+        printf("[fail] tcp get sockname failed");
         close(udp_fd);
         close(tcp_fd);
         exit(EXIT_FAILURE);
@@ -99,7 +99,7 @@ int main() {
     int assigned_tcp_port = ntohs(tcp_addr.sin_port);
 
     if (listen(tcp_fd, 10) < 0) {
-        printf("tcp listen failed");
+        printf("[fail] tcp listen failed");
         close(udp_fd);
         close(tcp_fd);
         exit(EXIT_FAILURE);
@@ -107,9 +107,13 @@ int main() {
 
     char local_ip[INET_ADDRSTRLEN];
     get_local_ip(local_ip, sizeof(local_ip));
+    printf("[ok] tcp server listening on %s:%d\n", local_ip, assigned_tcp_port);
     // socket now ready for recvfrom() and sendto() ops
     // can be closed later on using this line frees the port as well as the file descriptor to prevent memory leaks
     // close(sock_fd);
     //
     // create a small tcp connection on whatever port is available
+    close(udp_fd);
+    close(tcp_fd);
+    return 0;
 }
