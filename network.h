@@ -41,4 +41,7 @@ ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, uint
 // receive a packet, validate custom header, extract payload
 ssize_t udp_ext_receive(int sockfd, udp_ext_packet_t *out_packet, struct sockaddr_in *sender_addr);
 
+// action defined by the user that occurs with broadcast and receive
+void broadcast(int sockfd, int tcp_port, int type);
+void recv_action(const udp_ext_packet_t *pkt, struct sockaddr_in *sender_addr);
 #endif
