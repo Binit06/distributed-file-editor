@@ -5,16 +5,13 @@
 // synchronize - this works to update the file data for the node by syncing to all other nodes, this is done per node and files may not be at the current state the user is writing
 //
 #include "network.h"
-#include <netinet/in.h>
-#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/types.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 
+#define BCAST_IP "255.255.255.255"
 #define UDP_PORT 9999
 
 void get_local_ip(char *ip_buffer, size_t buffer_len) {
@@ -109,9 +106,42 @@ ssize_t udp_ext_receive(int sockfd, udp_ext_packet_t *out_packet, struct sockadd
     return out_packet->header.payload_len;
 }
 
-void broadcast() {
+void broadcast(int sockfd, int tcp_port, int type) {
     // this consist of the action that is done when a broadcast occurs
     // a hearbeat is sent to the entire network
+    // type = 1 -> heartbeat
+    // type = 2 -> consensus
+    struct sockaddr_in dest_addr;
+    memset(&dest_addr, 0, sizeof(dest_addr));
+    dest_addr.sin_family = AF_INET;
+    dest_addr.sin_port = htons(UDP_PORT);
+    inet_pton(AF_INET, BCAST_IP, &dest_addr.sin_addr);
+
+    // since I am taking only one node per device I am free to take IP as the id of the node
+    char local_ip[INET_ADDRSTRLEN];
+    get_local_ip(local_ip, sizeof(local_ip));
+
+    char msg[64];
+    int len;
+    if (type == 1) {
+        len = snprintf(msg, sizeof(msg), "[heartbeat] %s %d", local_ip, tcp_port);
+    } else if (type == 2) {
+        len = snprintf(msg, sizeof(msg), "[consensus]");
+    } else {
+        printf("[fail]: only type = 1, heartbeat and type = 2, consensus are supported");
+        return;
+    }
+    
+    size_t sent;
+    if (len > 0 && len < (int)sizeof(msg)) {
+        sent = sendto(sockfd, msg, len, 0, (struct sockaddr*)&dest_addr, sizeof(dest_addr));
+    }
+    if (sent < 0) {
+        printf("[fail]: faile to broadcast heartbear");
+        // close(sockfd);
+    }
+
+    printf("[ok] heartbeat sent");
 }
 
 void recv_action(udp_ext_packet_t *out_packet) {
@@ -147,8 +177,7 @@ int main() {
     if (bind(udp_fd, (const struct sockaddr *)&udp_addr, sizeof(udp_addr)) < 0) {
         printf("[fail] udp bind failed");
         close(udp_fd);
-        exit(EXIT_FAILURE);
-    }
+        exit(EXIT_FAILURE); }
     printf("[ok] udp socket bound at port %d\n", UDP_PORT);
 
     if ((tcp_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
