@@ -190,7 +190,7 @@ void recv_action(const udp_ext_packet_t *pkt, struct sockaddr_in *sender_addr) {
     }
 }
 
-int main() {
+int create() {
     // create an udp port at 9999 this will work as a broadcaster for hearbeat and basic low packet size operation such as consensus
     int tcp_fd;
     struct sockaddr_in tcp_addr;
