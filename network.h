@@ -77,7 +77,7 @@ void node_cleanup(node_ctx_t *ctx);
 
 int iptab_upsert(node_ctx_t *ctx, const char *id, const char *ip, int tcp_port);
 void iptab_prune(node_ctx_t *ctx, int timeout_sec);
-void iptab_print(const node_ctx_t *ctx);
+void iptab_print(const node_ctx_t *ctx, int ipc_fd);
 
 int udp_ext_create_socket(uint16_t bind_port, int timeout_ms);
 ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, 

@@ -112,11 +112,11 @@ void iptab_prune(node_ctx_t *ctx, int timeout_sec) {
     }
 }
 
-void iptab_print(const node_ctx_t *ctx) {
+void iptab_print(const node_ctx_t *ctx, int ipc_fd) {
     time_t now = time(NULL);
-    printf("%zu peers\n", ctx->peer_count);
+    dprintf(ipc_fd,"%zu peers\n", ctx->peer_count);
     for (size_t i = 0; i < ctx->peer_count; i++) {
-        printf("[%zu] id=%s ip=%s, port=%d, last_seen=%.0fs ago\n", i, ctx->peers[i].id, ctx->peers[i].ip, ctx->peers[i].tcp_port, difftime(now, ctx->peers[i].last_seen));
+        dprintf(ipc_fd,"[%zu] id=%s ip=%s, port=%d, last_seen=%.0fs ago\n", i, ctx->peers[i].id, ctx->peers[i].ip, ctx->peers[i].tcp_port, difftime(now, ctx->peers[i].last_seen));
     }
 }
 

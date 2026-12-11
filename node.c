@@ -88,7 +88,7 @@ static void handle_ipc(node_ctx_t *ctx, int ipc_fd) {
     line[strcspn(line, "\r\n")] = '\0';
 
     if (strcmp(line, "peers") == 0) {
-        iptab_print(ctx);
+        iptab_print(ctx, client_fd);
         dprintf(client_fd, "[ok] peers printed to daemon\n");
     } else if (strcmp(line, "discover") == 0) {
         broadcast(ctx, MSG_UDP_DISCOVER);
