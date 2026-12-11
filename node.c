@@ -15,7 +15,7 @@
 #include <time.h>
 typedef struct {
     char *id;
-} Node;
+} node;
 
 typedef struct {
     char *id;
@@ -23,7 +23,7 @@ typedef struct {
     int tcp_port;
     int tcp_fd; // this can stay -1 if not connected yet
     time_t last_seen;
-} IPTab;
+} iptab;
 
 int main() {
     // the node calls upon the network to first discover every node that is there in this subnet

@@ -6,15 +6,30 @@
 
 #include <netinet/in.h>
 
-#define UDP_EXT_MAGIC   0x55445045 // "UDPE" in hex to filter out random network noise
-#define UDP_EXT_VERSION 1
+#define UDP_PORT 9999
+#define UDP_EXT_MAGIC 0x55445045 // "UDPE" in hex to filter out network noise
+#define TCP_EXT_MAGIC 0x55445045
+#define PROTO_VERSION 1
+
 #define MAX_PAYLOAD_LEN 1024
+#define MAX_TCP_PAYLOAD (64*1024)
+#define MAX_PEERS 64
+#define NODE_ID_LEN 64
+
+#define HEARTBEAT_SEC 15
+#define PEER_TIMEOUT_SEC 45
 
 typedef enum {
-    MSG_DISCOVER = 1,
-    MSG_RESPONSE = 2,
-    MSG_DATA = 3
+    MSG_UDP_DISCOVER = 1,
+    MSG_UDP_HEARTBEAT = 2,
 } udp_msg_type_t;
+
+typedef enum {
+    MSG_TCP_HELLO = 1,
+    MSG_TCP_DATA = 2,
+    MSG_TCP_CONSENSUS = 3,
+    MSG_TCP_SYNC = 4
+} tcp_msg_type_t;
 
 #pragma pack(push, 1)
 typedef struct {
@@ -25,6 +40,13 @@ typedef struct {
     uint16_t payload_len; // Length of the following data
     uint16_t checksum;    // Optional integrity check
 } udp_ext_header_t;
+
+typedef struct {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t msg_type;
+    uint32_t payload_len;
+} tcp_ext_header_t;
 #pragma pack(pop)
 
 typedef struct {
@@ -32,16 +54,40 @@ typedef struct {
     uint8_t payload[MAX_PAYLOAD_LEN];
 } udp_ext_packet_t;
 
-// create the udp socket configured with SO_BROADCAST
+typedef struct {
+    char id[NODE_ID_LEN];
+    char ip[INET_ADDRSTRLEN];
+    int tcp_port;
+    time_t last_seen;
+} iptab_entry_t;
+
+typedef struct {
+    char id[NODE_ID_LEN];
+    char local_ip[INET_ADDRSTRLEN];
+    int udp_fd;
+    int tcp_fd;
+    int tcp_port;
+    uint16_t seq_num;
+    iptab_entry_t peers[MAX_PEERS];
+    size_t peer_count;
+} node_ctx_t;
+
+int node_init(node_ctx_t *ctx, const char *node_id);
+void node_cleanup(node_ctx_t *ctx);
+
+int iptab_upsert(node_ctx_t *ctx, const char *id, const char *ip, int tcp_port);
+void iptab_prune(node_ctx_t *ctx, int timeout_sec);
+void iptab_print(const node_ctx_t *ctx);
+
 int udp_ext_create_socket(uint16_t bind_port, int timeout_ms);
+ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, 
+                          uint16_t seq_num, const void *data, uint16_t data_len);
+void broadcast(node_ctx_t *ctx, udp_msg_type_t type);
+ssize_t udp_ext_receive(node_ctx_t *ctx);
 
-// broadcast the message
-ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, uint16_t seq_num, const void *data, uint16_t data_len);
-
-// receive a packet, validate custom header, extract payload
-ssize_t udp_ext_receive(int sockfd, udp_ext_packet_t *out_packet, struct sockaddr_in *sender_addr);
-
-// action defined by the user that occurs with broadcast and receive
-void broadcast(int sockfd, int tcp_port, int type);
-void recv_action(const udp_ext_packet_t *pkt, struct sockaddr_in *sender_addr);
+int tcp_ext_create_server(int *out_port);
+int tcp_ext_send(const char *peer_ip, int peer_port, uint8_t msg_type,
+                 const void *data, uint32_t data_len);
+int tcp_ext_receive(node_ctx_t *ctx);
+void broadcast_tcp_data(const node_ctx_t *ctx, const void *data, uint32_t data_len);
 #endif

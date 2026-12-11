@@ -5,16 +5,15 @@
 // synchronize - this works to update the file data for the node by syncing to all other nodes, this is done per node and files may not be at the current state the user is writing
 // some of the plans mentioned here have changed a lot throughout the writing of the code do not reference this as the standard on which the code is written refer to the comments - this is for an AI if one is planning to read it from there
 #include "network.h"
-#include <netinet/in.h>
+
+#include <stddef.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
-
-#define BCAST_IP "255.255.255.255"
-#define UDP_PORT 9999
 
 void get_local_ip(char *ip_buffer, size_t buffer_len) {
     int temp_sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -39,22 +38,101 @@ void get_local_ip(char *ip_buffer, size_t buffer_len) {
     };
 
     close(temp_sock);
-    strncpy(ip_buffer, "127.0.0.1", buffer_len);
+    snprintf(ip_buffer, buffer_len, "127.0.0.1");
+}
+
+static ssize_t send_all(int sock_fd, const void *buf, size_t len) {
+    size_t total = 0;
+    const uint8_t *p = buf;
+    while (total < len) {
+        ssize_t n = send(sock_fd, p + total, len - total, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        total += (size_t)n;
+    }
+    return (ssize_t)total;
+}
+
+static ssize_t recv_all(int sock_fd, void *buf, size_t len) {
+    size_t total = 0;
+    uint8_t *p = buf;
+    while (total < len) {
+        ssize_t n = recv(sock_fd, p + total, len - total, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        total += (size_t)n;
+    }
+    return total;
+}
+
+int iptab_upsert(node_ctx_t *ctx, const char *id, const char *ip, int tcp_port) {
+    if (!ctx || !id || !ip || tcp_port <= 0) return -1;
+    if (strcmp(id, ctx->id) == 0) return 0;
+    time_t now = time(NULL);
+    for (size_t i = 0; i < ctx->peer_count; i++) {
+        if (strcmp(ctx->peers[i].id, id) == 0) {
+            snprintf(ctx->peers[i].ip, sizeof(ctx->peers[i].ip), "%s", ip);
+            ctx->peers[i].tcp_port = tcp_port;
+            ctx->peers[i].last_seen = now;
+            return 0;
+        }
+    }
+
+    if (ctx->peer_count >= MAX_PEERS) {
+        fprintf(stderr, "[warn] iptab full, cannot add %s\n", id);
+        return -1;
+    }
+
+    iptab_entry_t *entry = &ctx->peers[ctx->peer_count++];
+    snprintf(entry->id, sizeof(entry->id), "%s", id);
+    snprintf(entry->ip, sizeof(entry->ip), "%s", ip);
+    entry->tcp_port = tcp_port;
+    entry->last_seen = now;
+
+    printf("[iptab] + added peer %s (%s:%d)\n", entry->id, entry->ip, entry->tcp_port);
+    return 1;
+}
+
+void iptab_prune(node_ctx_t *ctx, int timeout_sec) {
+    time_t now = time(NULL);
+    size_t i = 0;
+    while (i < ctx->peer_count) {
+        if (difftime(now, ctx->peers[i].last_seen) > timeout_sec) {
+            printf("[iptab] - pruned stale peer %s (%s:%d)\n", ctx->peers[i].id, ctx->peers[i].ip, ctx->peers[i].tcp_port);
+            ctx->peers[i] = ctx->peers[ctx->peer_count - 1];
+            ctx->peer_count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+void iptab_print(const node_ctx_t *ctx) {
+    time_t now = time(NULL);
+    printf("%zu peers\n", ctx->peer_count);
+    for (size_t i = 0; i < ctx->peer_count; i++) {
+        printf("[%zu] id=%s ip=%s, port=%d, last_seen=%.0fs ago\n", i, ctx->peers[i].id, ctx->peers[i].ip, ctx->peers[i].tcp_port, difftime(now, ctx->peers[i].last_seen));
+    }
 }
 
 int udp_ext_create_socket(uint16_t bind_port, int timeout_ms) {
     int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
     if (sockfd < 0) return -1;
 
-    int broadcast_enable = 1;
-    if (setsockopt(sockfd, SOL_SOCKET, SO_BROADCAST, &broadcast_enable, sizeof(broadcast_enable)) < 0) {
+    int yes = 1;
+    if (setsockopt(sockfd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes)) < 0) {
         close(sockfd);
         return -1;
     }
     if (timeout_ms > 0) {
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        struct timeval tv = {
+            .tv_sec = timeout_ms / 1000,
+            .tv_usec = (timeout_ms % 1000) * 1000
+        };
         setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
     if (bind_port > 0) {
@@ -73,9 +151,9 @@ int udp_ext_create_socket(uint16_t bind_port, int timeout_ms) {
 
 ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, uint16_t seq_num, const void *data, uint16_t data_len) {
     if (data_len > MAX_PAYLOAD_LEN) return -1;
-    udp_ext_packet_t pkt = {0};
+    udp_ext_packet_t pkt   = {0};
     pkt.header.magic       = htonl(UDP_EXT_MAGIC);
-    pkt.header.version     = UDP_EXT_VERSION;
+    pkt.header.version     = PROTO_VERSION;
     pkt.header.msg_type    = msg_type;
     pkt.header.seq_num     = htons(seq_num); // I am not sure what is the seq_num for but I its possibly the order of messages coming in UDP
     pkt.header.payload_len = htons(data_len);
@@ -93,152 +171,261 @@ ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, uint
     return sendto(sockfd, &pkt, total_len, 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
 }
 
-ssize_t udp_ext_receive(int sockfd, udp_ext_packet_t *out_packet, struct sockaddr_in *sender_addr) {
-    socklen_t addr_len = sizeof(struct sockaddr_in);
-    ssize_t recv_len = recvfrom(sockfd, out_packet, sizeof(udp_ext_packet_t), 0, (struct sockaddr *)sender_addr, &addr_len);
+void broadcast(node_ctx_t *ctx, udp_msg_type_t type) {
+    char msg[128];
+    int len = snprintf(msg, sizeof(msg), "%s %d", ctx->id, ctx->tcp_port);
+    if (len <= 0 || len >= (int)sizeof(msg)) {
+        fprintf(stderr, "[fail] failed to send udp payload\n");
+        return;
+    }
+    size_t sent = udp_ext_broadcast(ctx->udp_fd, UDP_PORT, (uint8_t)type, ctx->seq_num++, msg, (uint16_t)len);
+    if (sent < 0) {
+        perror("[fail] udp broadcast\n");
+    } else {
+        printf("[ok] udp broadcast type=%d (%zd bytes)\n", type, sent);
+    }
+}
+
+static void send_tcp_hello(const node_ctx_t *ctx, const char *peer_ip, int peer_port) {
+    char hello[128];
+    int len = snprintf(hello, sizeof(hello), "%s %d", ctx->id, ctx->tcp_port);
+    if (len > 0 && len < (int)sizeof(hello)) {
+        if (tcp_ext_send(peer_ip, peer_port, MSG_TCP_HELLO, hello, (uint32_t)len) < 0) {
+            fprintf(stderr, "[warn] failed tcp hello to %s:%d\n", peer_ip, peer_port);
+        }
+    }
+}
+
+ssize_t udp_ext_receive(node_ctx_t *ctx) {
+    udp_ext_packet_t pkt;
+    struct sockaddr_in sender_addr = {0};
+    socklen_t addr_len = sizeof(sender_addr);
+
+    ssize_t recv_len = recvfrom(ctx->udp_fd, &pkt, sizeof(pkt), 0, (struct sockaddr *)&sender_addr, &addr_len);
     if (recv_len < (ssize_t)sizeof(udp_ext_header_t)) {
         return -1;
     }
-
-    char local_ip_str[INET_ADDRSTRLEN];
-    get_local_ip(local_ip_str, sizeof(local_ip_str));
-
-    struct in_addr local_ip_bin;
-    inet_pton(AF_INET, local_ip_str, &local_ip_bin);
-
-    if (sender_addr->sin_addr.s_addr == local_ip_bin.s_addr || sender_addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
-        return -2; // ignore self loopback packets
+    if (ntohl(pkt.header.magic) != UDP_EXT_MAGIC || pkt.header.version != PROTO_VERSION) {
+        return -2;
     }
 
-    if (ntohl(out_packet->header.magic) != UDP_EXT_MAGIC) {
-        return -2; // ignoring unrelated traffic
+    uint16_t payload_len = ntohs(pkt.header.payload_len);
+    if (payload_len > MAX_PAYLOAD_LEN || recv_len < (ssize_t)(sizeof(udp_ext_header_t) * payload_len)) {
+        return -2;
     }
-    out_packet->header.seq_num = ntohs(out_packet->header.seq_num);
-    out_packet->header.payload_len = ntohs(out_packet->header.payload_len);
-
-    recv_action(out_packet, sender_addr);
-
-    return out_packet->header.payload_len;
-}
-
-void broadcast(int sockfd, int tcp_port, int type) {
-    // this consist of the action that is done when a broadcast occurs
-    // a hearbeat is sent to the entire network
-    // type = 1 -> discover
-    // type = 2 -> consensus
-    // type = 3 -> sync
-    // since I am taking only one node per device I am free to take IP as the id of the node
-    char local_ip[INET_ADDRSTRLEN];
-    get_local_ip(local_ip, sizeof(local_ip));
-
-    char msg[64];
-    int len;
-    if (type == 1) {
-        len = snprintf(msg, sizeof(msg), "[discover] %s %d", local_ip, tcp_port);
-    } else if (type == 2) {
-        len = snprintf(msg, sizeof(msg), "[consensus]");
-    } else if (type == 3) {
-        len = snprintf(msg, sizeof(msg), "[sync]"); // prbably will need the version over here for the current file but skipping it for now
-    } else {
-        printf("[fail]: only type = 1, heartbeat and type = 2, consensus are supported");
-        return;
-    }
-    
-    size_t sent;
-    if (len > 0 && len < (int)sizeof(msg)) {
-        sent = udp_ext_broadcast(sockfd, UDP_PORT, type, 0, msg, len);
-    }
-    if (sent < 0) {
-        printf("[fail]: faile to broadcast heartbear");
-        // close(sockfd);
-    }
-
-    printf("[ok] heartbeat sent");
-}
-
-void recv_action(const udp_ext_packet_t *pkt, struct sockaddr_in *sender_addr) {
-    // this consist of the action that is done when a broadcast occurs
-    // this allows for the network to be able to perform the action of adding the new IP to the IPTab and updating the IPTab by calling a function inside the node hence allowing the node to discover each other clearly for future connections
-    // there can be various actions here
-    // sync -> this sends a small version number alongside sync that helps the network ignore the broadcase in case 
-
     char sender_ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &sender_addr->sin_addr, sender_ip, sizeof(sender_ip));
+    inet_ntop(AF_INET, &sender_addr.sin_addr, sender_ip, sizeof(sender_ip));
 
     char payload[MAX_PAYLOAD_LEN + 1];
-    memcpy(payload, pkt->payload, pkt->header.payload_len);
-    payload[pkt->header.payload_len] = '\0';
+    memcpy(payload, pkt.payload, payload_len);
+    payload[payload_len] = '\0';
 
-    switch (pkt->header.msg_type) {
-        case 1: {
+    char peer_id[NODE_ID_LEN];
+    int peer_tcp_port = 0;
+    if (sscanf(payload, "%63s %d", peer_id, &peer_tcp_port) != 2) {
+        fprintf(stderr, "[warn] malformed udp payload from %s: %s\n", sender_ip, payload);
+        return -2;
+    }
+
+    if (strcmp(peer_id, ctx->id) == 0) {
+        return -2; // ignoring self broadcast
+    }
+
+    int added = iptab_upsert(ctx, peer_id, sender_ip, peer_tcp_port);
+    switch (pkt.header.msg_type) {
+        case MSG_UDP_DISCOVER:                                                                                                                                                          
+            printf("[udp-discover] %s at %s:%d\n", peer_id, sender_ip, peer_tcp_port);                                                                                                  
+            send_tcp_hello(ctx, sender_ip, peer_tcp_port);                                                                                                                              
+            break;                                                                                                                                                                      
+        case MSG_UDP_HEARTBEAT:                                                                                                                                                         
+            if (added == 1) {                                                                                                                                                           
+                /* newly noticed peer via heartbeat: introduce ourselves */                                                                                                             
+                send_tcp_hello(ctx, sender_ip, peer_tcp_port);                                                                                                                          
+            }                                                                                                                                                                           
+            break;                                                                                                                                                                      
+        default:                                                                                                                                                                        
+            printf("[warn] unknown udp msg_type %u from %s\n", pkt.header.msg_type, sender_ip);                                                                                         
+            break;           
+    }
+
+    return payload_len;
+}
+
+int tcp_ext_create_server(int *out_port) {
+    int tcp_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp_fd < 0) return -1;
+
+    int yes = 1;
+    setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in tcp_addr = {0};
+    tcp_addr.sin_family = AF_INET;
+    tcp_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    tcp_addr.sin_port = htons(0);
+
+    if (bind(tcp_fd, (struct sockaddr *)&tcp_addr, sizeof(tcp_addr)) < 0) {
+        close(tcp_fd);
+        return -1;
+    }
+
+    socklen_t tcp_len = sizeof(tcp_addr);
+    if (getsockname(tcp_fd, (struct sockaddr *)&tcp_addr, &tcp_len) < 0) {
+        close(tcp_fd);
+        return -1;
+    }
+    *out_port = ntohs(tcp_addr.sin_port);
+    if (listen(tcp_fd, 16) < 0) {
+        close(tcp_fd);
+        return -1;
+    }
+    return tcp_fd;
+}
+
+int tcp_ext_send(const char *peer_ip, int peer_port, uint8_t msg_type, const void *data, uint32_t data_len) {
+    if (data_len > MAX_TCP_PAYLOAD) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = {
+        .tv_sec = 3,
+        .tv_usec = 0
+    };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)peer_port);
+    if (inet_pton(AF_INET, peer_ip, &addr.sin_addr) <= 0) {
+        close(fd);
+        return -1;
+    }
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    tcp_ext_header_t hdr = {
+        .magic = htonl(TCP_EXT_MAGIC),
+        .version = PROTO_VERSION,
+        .msg_type = msg_type,
+        .payload_len = htonl(data_len)
+    };
+
+    if (send_all(fd, &hdr, sizeof(hdr)) < 0 || (data_len > 0 && send_all(fd, data, data_len) < 0)) {
+        close(fd);
+        return -1;
+    }
+
+    close(fd);
+    return 0;
+}
+
+static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_type, const uint8_t *payload, uint32_t payload_len) {
+    switch (msg_type) {
+        case MSG_TCP_HELLO: {
+            char peer_id[NODE_ID_LEN];
             int peer_tcp_port = 0;
-            if (sscanf(payload, "%d", &peer_tcp_port) == 1) {
-                printf("[discover] Peer %s listening on tcp port %d\n",sender_ip, peer_tcp_port);
-                // here the node that discovered the udp discover request will tell the peer node about itself by forming a tcp connection about itself letting it know that it exist and can be connected to
+            if (payload && scanf((const char *)payload, "%63s &d", peer_id, &peer_tcp_port) == 2) {
+                printf("[tcp-hello] %s at %s:%d\n", peer_id, sender_ip, peer_tcp_port);
+                iptab_upsert(ctx, peer_id, sender_ip, peer_tcp_port);
             }
             break;
         }
-        case 2:
-            printf("[consensus] request found from %s\n", sender_ip);
+        case MSG_TCP_DATA:
+            printf("[tcp-data] %u bytes from %s: %.*s\n", payload_len, sender_ip, (int)payload_len, payload ? (const char *)payload : "");
             break;
-        case 3:
-            printf("[sync] request found from %s\n", sender_ip);
+        case MSG_TCP_CONSENSUS:
+            printf("[tcp-consensus] from %s (%u bytes)\n", sender_ip, payload_len);
+            break;
+        case MSG_TCP_SYNC:
+            printf("[tcp-sync] from %s (%u bytes)\n", sender_ip, payload_len);
             break;
         default:
-            printf("[warn] unknown msg_type sent from %s\n", sender_ip);
+            printf("[warn] unknown tcp msg_type %u from %s\n", msg_type, sender_ip);
             break;
     }
 }
 
-int create() {
-    // create an udp port at 9999 this will work as a broadcaster for hearbeat and basic low packet size operation such as consensus
-    int tcp_fd;
-    struct sockaddr_in tcp_addr;
-    socklen_t tcp_len = sizeof(tcp_addr);
-    
-    int udp_fd = udp_ext_create_socket(UDP_PORT, 1000);
+int tcp_ext_receive(node_ctx_t *ctx) {
+    struct sockaddr_in client_addr = {0};
+    socklen_t client_len = sizeof(client_addr);
 
-    if ((tcp_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
-        printf("[fail] tcp socket creation failed");
-        exit(EXIT_FAILURE);
+    int client_fd = accept(ctx->tcp_fd, (struct sockaddr *)&client_addr, &client_len);
+    if (client_fd < 0) return -1;
+
+    char sender_ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &client_addr.sin_addr, sender_ip, sizeof(sender_ip));
+
+    tcp_ext_header_t hdr;
+    if (recv_all(client_fd, &hdr, sizeof(hdr)) < 0 ||
+        ntohl(hdr.magic) != TCP_EXT_MAGIC ||
+        hdr.version != PROTO_VERSION) {
+        close(client_fd);
+        return -1;
     }
 
-    memset(&tcp_addr, 0, sizeof(tcp_addr));
-    tcp_addr.sin_family = AF_INET;
-    tcp_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    tcp_addr.sin_port = htons(0); // assign a random available port
-    
-    if (bind(tcp_fd, (const struct sockaddr *)&tcp_addr, sizeof(tcp_addr)) < 0) {
-        printf("[fail] tcp bind failed");
-        close(udp_fd);
-        close(tcp_fd);
-        exit(EXIT_FAILURE);
+    uint32_t payload_len = ntohl(hdr.payload_len);
+    if (payload_len > MAX_TCP_PAYLOAD) {
+        close(client_fd);
+        return -1;
+    }
+    uint8_t *payload = NULL;
+    if (payload_len > 0) {
+        payload = malloc(payload_len + 1);
+        if (!payload || recv_all(client_fd, payload, payload_len) < 0) {
+            free(payload);
+            close(client_fd);
+            return -1;
+        }
+        payload[payload_len] = '\0';
     }
 
-    if (getsockname(tcp_fd, (struct sockaddr*)&tcp_addr, &tcp_len) < 0) {
-        printf("[fail] tcp get sockname failed");
-        close(udp_fd);
-        close(tcp_fd);
-        exit(EXIT_FAILURE);
-    }
-    int assigned_tcp_port = ntohs(tcp_addr.sin_port);
+    tcp_recv_action(ctx, sender_ip, hdr.msg_type, payload, payload_len);
 
-    if (listen(tcp_fd, 10) < 0) {
-        printf("[fail] tcp listen failed");
-        close(udp_fd);
-        close(tcp_fd);
-        exit(EXIT_FAILURE);
-    }
-
-    char local_ip[INET_ADDRSTRLEN];
-    get_local_ip(local_ip, sizeof(local_ip));
-    printf("[ok] tcp server listening on %s:%d\n", local_ip, assigned_tcp_port);
-    // socket now ready for recvfrom() and sendto() ops
-    // can be closed later on using this line frees the port as well as the file descriptor to prevent memory leaks
-    // close(sock_fd);
-    //
-    // create a small tcp connection on whatever port is available
-    close(udp_fd);
-    close(tcp_fd);
+    free(payload);
+    close(client_fd);
     return 0;
+}
+
+void broadcast_tcp_data(const node_ctx_t *ctx, const void *data, uint32_t data_len) {
+    for (size_t i = 0; i < ctx->peer_count; i++) {
+        if (tcp_ext_send(ctx->peers[i].ip, ctx->peers[i].tcp_port, MSG_TCP_DATA, data, data_len) < 0) {
+            fprintf(stderr, "[warn] failed sending data to %s (%s:%d)\n", ctx->peers[i].id, ctx->peers[i].ip, ctx->peers[i].tcp_port);
+        }
+    }
+}
+
+int node_init(node_ctx_t *ctx, const char *node_id) {
+    memset(ctx, 0, sizeof(*ctx));
+    get_local_ip(ctx->local_ip, sizeof(ctx->local_ip));
+
+    ctx->udp_fd = udp_ext_create_socket(UDP_PORT, 0);
+    if (ctx->udp_fd < 0) {
+        perror("[fail] udp socket");
+        return -1;
+    }
+
+    ctx->tcp_fd = tcp_ext_create_server(&ctx->tcp_port);
+    if (ctx->tcp_fd < 0) {
+        perror("[fail] tcp server");
+        close(ctx->udp_fd);
+        ctx->udp_fd = -1;
+        return -1;
+    }
+
+    if (node_id && node_id[0] != '\0') {
+        snprintf(ctx->id, sizeof(ctx->id), "%s", node_id);
+    } else {
+        snprintf(ctx->id, sizeof(ctx->id), "%s:%d", ctx->local_ip, ctx-> tcp_port);
+    }
+
+    printf("[ok] node '%s' listening on tcp %s:%d (udp %d)\n", ctx->id, ctx->local_ip, ctx->tcp_port, UDP_PORT);
+    return 0;
+}
+
+void node_cleanup(node_ctx_t *ctx) {
+    if (ctx->udp_fd >= 0) close(ctx->udp_fd);
+    if (ctx->tcp_fd >= 0) close(ctx->tcp_fd);
+    ctx->udp_fd = -1;
+    ctx->tcp_fd = -1;
 }
