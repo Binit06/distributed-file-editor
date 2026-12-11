@@ -10,15 +10,31 @@
 // upon every save to the file each data is vector versioned so that the forward versions could be directly taken while in case of conflict the node starts a diff service on the editor
 // the diff service shall show the data that has conflicts and the user can choose the best options
 // every 15 seconds a heartbeat is sent to all the nodes to determine if all the nodes are still connected + to allow a consensus on the data that everyone has and the data with 2/3rd majority takes priority over the minority data are told to update the file as there changes has been rejected by the majority (fking majoritarian system fk yeah)
-// do not take this into consideration, the plan has changed a lot and read the comments on the functions to get an idea of how things work
 
+
+// how contentspace works
+// the content space is a speceific location that holds all the version of the file inside the node
+// every edit that is made is saved as the filename.ext.version in the contentspace
+// the file is symlinked to the file in the contentspace upon every save
+// the new version for the file is created in the contenspace and the symlink is update for the original file
+// this file can only be saved if and only if there are no file names already there with the same version that is to be stored
+// for instance if some other node that is running a version ahead already made a consesnsus and nodes edit were approved this can come and autosave as filename.ext.version on this node's contentspace
+// before the file can now be symlinked onto the new version the issues must be fixed
+// this opens the idea for a small commandment system for diff measurement
+// a small c file, ./editor user_file_name.ext consensus.ext.version
+// this diff editor can produce three output per line (addition, removal, modification)
+// based on these three the user have to choose which one to take into consideration per line his change or the change from the node (only modifications are necessarily to be corrected, addition and deletion can be skipped over)
+// after this ./editor proceed creates a new file version from the last known version in the contentspace and symlinks the new user_file_name.txt to the newly created version and a consensus is asked from all the networks
+// a consensus works as the current version number is sent so that everyone can agree upon the same as a TCP request
+// once the majority of people have decide a version as there latest and agreed on the consensus
+// every node must update there consensus.ext.version by asking other nodes for the latest file versions allowing every other content to be updates as well
 #include "network.h"
 
-#include <errno.h>                                                                                                                                                                      
-#include <poll.h>                                                                                                                                                                       
-#include <signal.h>                                                                                                                                                                     
-#include <stdio.h>                                                                                                                                                                      
-#include <string.h>                                                                                                                                                                     
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/poll.h>
 #include <time.h>
 #include <unistd.h> 
@@ -29,26 +45,26 @@ static void handle_sigint(int sig) {
     running = 0;
 }
 
-static void handle_stdin(node_ctx_t *ctx, struct pollfd *stdin_pfd) {                                                                                                                   
-    char line[512];                                                                                                                                                                     
-    if (!fgets(line, sizeof(line), stdin)) {                                                                                                                                            
-        stdin_pfd->fd = -1; /* EOF: stop polling stdin */                                                                                                                               
-        return;                                                                                                                                                                         
-    }                                                                                                                                                                                   
-    line[strcspn(line, "\r\n")] = '\0';                                                                                                                                                 
-                                                                                                                                                                                        
-    if (strcmp(line, "peers") == 0) {                                                                                                                                                   
-        iptab_print(ctx);                                                                                                                                                               
-    } else if (strcmp(line, "discover") == 0) {                                                                                                                                         
-        broadcast(ctx, MSG_UDP_DISCOVER);                                                                                                                                               
-    } else if (strncmp(line, "send ", 5) == 0) {                                                                                                                                        
-        const char *msg = line + 5;                                                                                                                                                     
-        broadcast_tcp_data(ctx, msg, (uint32_t)strlen(msg));                                                                                                                            
-    } else if (strcmp(line, "quit") == 0) {                                                                                                                                             
-        running = 0;                                                                                                                                                                    
-    } else if (line[0] != '\0') {                                                                                                                                                       
-        printf("Commands: peers | discover | send <text> | quit\n");                                                                                                                    
-    }                                                                                                                                                                                   
+static void handle_stdin(node_ctx_t *ctx, struct pollfd *stdin_pfd) {
+    char line[512];
+    if (!fgets(line, sizeof(line), stdin)) {
+        stdin_pfd->fd = -1;
+        return;
+    }
+    line[strcspn(line, "\r\n")] = '\0';
+
+    if (strcmp(line, "peers") == 0) {
+        iptab_print(ctx);
+    } else if (strcmp(line, "discover") == 0) {
+        broadcast(ctx, MSG_UDP_DISCOVER);
+    } else if (strncmp(line, "send ", 5) == 0) {
+        const char *msg = line + 5;
+        broadcast_tcp_data(ctx, msg, (uint32_t)strlen(msg));
+    } else if (strcmp(line, "quit") == 0) {
+        running = 0;
+    } else if (line[0] != '\0') {
+        printf("Commands: peers | discover | send <text> | quit\n");
+    }
 }
 
 int main(int argc, char **argv) {
