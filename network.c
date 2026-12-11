@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -178,9 +179,9 @@ void broadcast(node_ctx_t *ctx, udp_msg_type_t type) {
         fprintf(stderr, "[fail] failed to send udp payload\n");
         return;
     }
-    size_t sent = udp_ext_broadcast(ctx->udp_fd, UDP_PORT, (uint8_t)type, ctx->seq_num++, msg, (uint16_t)len);
+    ssize_t sent = udp_ext_broadcast(ctx->udp_fd, UDP_PORT, (uint8_t)type, ctx->seq_num++, msg, (uint16_t)len);
     if (sent < 0) {
-        perror("[fail] udp broadcast\n");
+        perror("[fail] udp broadcast");
     } else {
         printf("[ok] udp broadcast type=%d (%zd bytes)\n", type, sent);
     }
@@ -210,7 +211,7 @@ ssize_t udp_ext_receive(node_ctx_t *ctx) {
     }
 
     uint16_t payload_len = ntohs(pkt.header.payload_len);
-    if (payload_len > MAX_PAYLOAD_LEN || recv_len < (ssize_t)(sizeof(udp_ext_header_t) * payload_len)) {
+    if (payload_len > MAX_PAYLOAD_LEN || recv_len < (ssize_t)(sizeof(udp_ext_header_t) + payload_len)) {
         return -2;
     }
     char sender_ip[INET_ADDRSTRLEN];
@@ -325,7 +326,7 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
         case MSG_TCP_HELLO: {
             char peer_id[NODE_ID_LEN];
             int peer_tcp_port = 0;
-            if (payload && scanf((const char *)payload, "%63s &d", peer_id, &peer_tcp_port) == 2) {
+            if (payload && sscanf((const char *)payload, "%63s %d", peer_id, &peer_tcp_port) == 2) {
                 printf("[tcp-hello] %s at %s:%d\n", peer_id, sender_ip, peer_tcp_port);
                 iptab_upsert(ctx, peer_id, sender_ip, peer_tcp_port);
             }
