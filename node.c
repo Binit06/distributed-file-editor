@@ -54,10 +54,9 @@ static int ipc_init(void) {
     }
 
     struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, IPC_SOCK_PATH, sizeof(addr.sun_path) - 1);
+    get_ipc_sock_path(addr.sun_path, sizeof(addr.sun_path));
 
-    unlink(IPC_SOCK_PATH);
+    unlink(addr.sun_path);
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("[fail] unix bind");
@@ -161,7 +160,9 @@ int main(int argc, char **argv) {
     }
     
     close(ipc_fd);
-    unlink(IPC_SOCK_PATH);
+    char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    get_ipc_sock_path(sock_path, sizeof(sock_path));
+    unlink(sock_path);
     printf("\n[ok] shutting down node '%s' \n", ctx.id);
     node_cleanup(&ctx);
     return 0;
