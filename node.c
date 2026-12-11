@@ -28,6 +28,7 @@
 // a consensus works as the current version number is sent so that everyone can agree upon the same as a TCP request
 // once the majority of people have decide a version as there latest and agreed on the consensus
 // every node must update there consensus.ext.version by asking other nodes for the latest file versions allowing every other content to be updates as well
+#include "ipc.h"
 #include "network.h"
 
 #include <errno.h>
@@ -35,9 +36,9 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/poll.h>
+#include <sys/un.h>
 #include <time.h>
-#include <unistd.h> 
+#include <unistd.h>
 
 static volatile sig_atomic_t running = 1;
 static void handle_sigint(int sig) {
@@ -45,26 +46,64 @@ static void handle_sigint(int sig) {
     running = 0;
 }
 
-static void handle_stdin(node_ctx_t *ctx, struct pollfd *stdin_pfd) {
+static int ipc_init(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("[fail] unix socket");
+        return -1;
+    }
+
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, IPC_SOCK_PATH, sizeof(addr.sun_path) - 1);
+
+    unlink(IPC_SOCK_PATH);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("[fail] unix bind");
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 5) < 0) {
+        perror("[fail] unix listen");
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+static void handle_ipc(node_ctx_t *ctx, int ipc_fd) {
+    int client_fd = accept(ipc_fd, NULL, NULL);
+    if (client_fd < 0) return;
+
     char line[512];
-    if (!fgets(line, sizeof(line), stdin)) {
-        stdin_pfd->fd = -1;
+    ssize_t n = read(client_fd, line, sizeof(line) - 1);
+    if (n <= 0) {
+        close(client_fd);
         return;
     }
+    line[n] = '\0';
     line[strcspn(line, "\r\n")] = '\0';
 
     if (strcmp(line, "peers") == 0) {
         iptab_print(ctx);
+        dprintf(client_fd, "[ok] peers printed to daemon\n");
     } else if (strcmp(line, "discover") == 0) {
         broadcast(ctx, MSG_UDP_DISCOVER);
+        dprintf(client_fd, "[ok] discover broadcast sent\n");
     } else if (strncmp(line, "send ", 5) == 0) {
         const char *msg = line + 5;
         broadcast_tcp_data(ctx, msg, (uint32_t)strlen(msg));
+        dprintf(client_fd, "[ok] snet: %s\n", msg);
     } else if (strcmp(line, "quit") == 0) {
+        dprintf(client_fd, "[ok] shutting down node '%s'\n", ctx->id);
         running = 0;
     } else if (line[0] != '\0') {
-        printf("Commands: peers | discover | send <text> | quit\n");
+        dprintf(client_fd, "Commands: peers | discover | send <text> | quit\n");
     }
+
+    close(client_fd);
 }
 
 int main(int argc, char **argv) {
@@ -76,7 +115,6 @@ int main(int argc, char **argv) {
     // now all of the nodes that responded to the discover know each other and can talk to each other
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa = {0};
-
     sa.sa_handler = handle_sigint;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -87,13 +125,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int ipc_fd = ipc_init();
+    if (ipc_fd < 0) {
+        node_cleanup(&ctx);
+        return 1;
+    }
+
     broadcast(&ctx, MSG_UDP_DISCOVER);
     time_t last_hearbeat = time(NULL);
 
     struct pollfd fds[3] = {
         { .fd = ctx.udp_fd, .events = POLLIN },
         { .fd = ctx.tcp_fd, .events = POLLIN },
-        { .fd = STDIN_FILENO, .events = POLLIN },
+        { .fd = ipc_fd, .events = POLLIN },
     };
 
     while (running) {
@@ -104,15 +148,9 @@ int main(int argc, char **argv) {
             break;
         }
 
-        if (fds[0].revents & POLLIN) {
-            udp_ext_receive(&ctx);
-        }
-        if (fds[1].revents & POLLIN) {
-            tcp_ext_receive(&ctx);
-        }
-        if (fds[2].fd >= 0 && (fds[2].revents & (POLLIN | POLLHUP))) {
-            handle_stdin(&ctx, &fds[2]);
-        }
+        if (fds[0].revents & POLLIN) udp_ext_receive(&ctx);
+        if (fds[1].revents & POLLIN) tcp_ext_receive(&ctx);
+        if (fds[2].revents & POLLIN) handle_ipc(&ctx, ipc_fd);
 
         time_t now = time(NULL);
         if (difftime(now, last_hearbeat) >= HEARTBEAT_SEC) {
@@ -121,7 +159,9 @@ int main(int argc, char **argv) {
             last_hearbeat = now;
         }
     }
-
+    
+    close(ipc_fd);
+    unlink(IPC_SOCK_PATH);
     printf("\n[ok] shutting down node '%s' \n", ctx.id);
     node_cleanup(&ctx);
     return 0;
