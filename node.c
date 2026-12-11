@@ -36,6 +36,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,6 +55,7 @@ static int ipc_init(void) {
     }
 
     struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
     get_ipc_sock_path(addr.sun_path, sizeof(addr.sun_path));
 
     unlink(addr.sun_path);

@@ -14,6 +14,7 @@ static int send_cmd(const char *cmd) {
     }
 
     struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
     get_ipc_sock_path(addr.sun_path, sizeof(addr.sun_path));
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
