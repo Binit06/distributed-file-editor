@@ -1,7 +1,6 @@
 #include "ipc.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -15,11 +14,10 @@ static int send_cmd(const char *cmd) {
     }
 
     struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, IPC_SOCK_PATH, sizeof(addr.sun_path) - 1);
+    get_ipc_sock_path(addr.sun_path, sizeof(addr.sun_path));
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        fprintf(stderr, "[fail] cannot connect to daemon at %s\n", IPC_SOCK_PATH);
+        fprintf(stderr, "[fail] cannot connect to daemon at %s\n", addr.sun_path);
         close(fd);
         return -1;
     }
