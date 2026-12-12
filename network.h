@@ -5,6 +5,7 @@
 #define NETWORK_H
 
 #include <netinet/in.h>
+#include <time.h>
 
 #define UDP_PORT 9999
 #define UDP_EXT_MAGIC 0x55445045 // "UDPE" in hex to filter out network noise
@@ -27,9 +28,25 @@ typedef enum {
 typedef enum {
     MSG_TCP_HELLO = 1,
     MSG_TCP_DATA = 2,
-    MSG_TCP_CONSENSUS = 3,
-    MSG_TCP_SYNC = 4
+    MSG_TCP_CONSENSUS = 3, // this counts in for what the majority of the nodes say which file version they are using
+    MSG_TCP_SYNC = 4, // this is broadcasted from one node to all iptab nodes to try to sync and merge the file produced by the current node
+    // once the sync has been done by a majority of the node upon taking a consensus most of the nodes that disagreed to sync must also take this node as a forceful yes
+    MSG_TYPE_CONSENSUS_REV = 5
 } tcp_msg_type_t;
+
+typedef struct {
+    char ip[INET_ADDRSTRLEN];
+    int tcp_port;
+    int version;
+} consensus_vote_t;
+
+typedef struct {
+    int active;
+    time_t started_at;
+    size_t expected;
+    size_t received;
+    consensus_vote_t votes[MAX_PEERS];
+} consensus_state_t;
 
 #pragma pack(push, 1)
 typedef struct {
@@ -70,6 +87,7 @@ typedef struct {
     uint16_t seq_num;
     iptab_entry_t peers[MAX_PEERS];
     size_t peer_count;
+    consensus_state_t cons;
 } node_ctx_t;
 
 int node_init(node_ctx_t *ctx, const char *node_id);
@@ -90,4 +108,9 @@ int tcp_ext_send(const char *peer_ip, int peer_port, uint8_t msg_type,
                  const void *data, uint32_t data_len);
 int tcp_ext_receive(node_ctx_t *ctx);
 void broadcast_tcp_data(const node_ctx_t *ctx, const void *data, uint32_t data_len);
+
+void start_consensus(node_ctx_t *ctx);
+void get_consensus(int *v);
+void finish_consensus(node_ctx_t *ctx);
+void tick_consensus(node_ctx_t *ctx, int timeout);
 #endif

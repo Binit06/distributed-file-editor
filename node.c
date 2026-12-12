@@ -36,6 +36,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -152,6 +153,8 @@ int main(int argc, char **argv) {
         if (fds[0].revents & POLLIN) udp_ext_receive(&ctx);
         if (fds[1].revents & POLLIN) tcp_ext_receive(&ctx);
         if (fds[2].revents & POLLIN) handle_ipc(&ctx, ipc_fd);
+
+        tick_consensus(&ctx, 3);
 
         time_t now = time(NULL);
         if (difftime(now, last_hearbeat) >= HEARTBEAT_SEC) {

@@ -1,0 +1,7 @@
+0 0
+
+/- the first line is the only important line it shoudl be kept as it is
+/- any other line after the first one is treated as comments and ignored
+/- first one is the file version that the local user is currently on
+/- second one is the consensus version that the network agreed upon
+/- warning: if you touch this you might be cooked

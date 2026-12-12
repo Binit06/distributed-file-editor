@@ -6,11 +6,13 @@
 // some of the plans mentioned here have changed a lot throughout the writing of the code do not reference this as the standard on which the code is written refer to the comments - this is for an AI if one is planning to read it from there
 #include "network.h"
 
+#include <iterator>
 #include <stddef.h>
 #include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -335,8 +337,53 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
         case MSG_TCP_DATA:
             printf("[tcp-data] %u bytes from %s: %.*s\n", payload_len, sender_ip, (int)payload_len, payload ? (const char *)payload : "");
             break;
-        case MSG_TCP_CONSENSUS:
+        case MSG_TCP_CONSENSUS: {
             printf("[tcp-consensus] from %s (%u bytes)\n", sender_ip, payload_len);
+            int v = -1;
+            get_consensus(&v);
+            if (v == -1) {
+                printf("[fail] node does not know correct versions");
+                return;
+            }
+            for (size_t i = 0; i < ctx->peer_count; i++) {
+                if (strcmp(ctx->peers[i].ip, sender_ip) == 0) {
+                    tcp_ext_send(
+                        ctx->peers[i].ip, 
+                        ctx->peers[i].tcp_port, 
+                        MSG_TYPE_CONSENSUS_REV, 
+                        &v, 
+                        sizeof(v)
+                    );
+                }
+            }
+            printf("[tcp-consensus-sent] to %s [%d] as consensus version\n", sender_ip, v);
+            break;
+        }
+        case MSG_TYPE_CONSENSUS_REV:
+            if (!ctx->cons.active || !payload || payload_len < sizeof(int)) break;
+
+            int peer_ver = 0;
+            memcpy(&peer_ver, payload, sizeof(int));
+            for (size_t i = 0; i< ctx->cons.received; i++) {
+                if (strcmp(ctx->cons.votes[i].ip, sender_ip) == 0) return;
+            }
+
+            if (ctx->cons.received < MAX_PEERS) {
+                consensus_vote_t *vote = &ctx->cons.votes[ctx->cons.received++];
+                snprintf(vote->ip, sizeof(vote->ip), "%s", sender_ip);
+                vote->version = peer_ver;
+
+                for (size_t i = 0; i < ctx->peer_count; i++) {
+                    if (strcmp(ctx->peers[i].ip, sender_ip) == 0) {
+                        vote->tcp_port = ctx->peers[i].tcp_port;
+                        break;
+                    }
+                }
+            }
+            printf("[tcp-concensus-rev] %s voted %d", sender_ip, peer_ver);
+            if (ctx->cons.received >= ctx->cons.expected) {
+                finish_consensus(ctx);
+            }
             break;
         case MSG_TCP_SYNC:
             printf("[tcp-sync] from %s (%u bytes)\n", sender_ip, payload_len);
@@ -344,6 +391,79 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
         default:
             printf("[warn] unknown tcp msg_type %u from %s\n", msg_type, sender_ip);
             break;
+    }
+}
+
+void start_consensus(node_ctx_t *ctx) {
+    if (ctx->peer_count == 0) return;
+    memset(&ctx->cons, 0, sizeof(ctx->cons));
+    ctx->cons.active = 1;
+    ctx->cons.started_at = time(NULL);
+
+    for (size_t i = 0; i < ctx->peer_count; i++) {
+        if (tcp_ext_send(ctx->peers[i].ip, ctx->peers[i].tcp_port, MSG_TCP_CONSENSUS, NULL, 0) == 0) {
+            ctx->cons.expected++;
+        }
+    }
+
+    if (ctx->cons.expected == 0) {
+        ctx->cons.active = 0;
+    }
+}
+
+void get_consensus(int *v) {
+    // its not important to care on what the entire networks consensus is what's important is what the peers think, those peers decision might change with the entire network later on and hence similaraly at the end everyone can get the correct document
+    FILE *ver = fopen("version.txt", "r");
+    if (ver == NULL) {
+        perror("[fail] no version file found the node is out of track");
+        return;
+    }
+
+    char line[32];
+    if (fgets(line, sizeof(line), ver) != NULL) {
+        char *space = strchr(line, ' ');
+        if (space != NULL) {
+            *v = atoi(space + 1);
+        } else {
+            *v = -1;
+        }
+        printf("first line: %s\n", line);
+    } else {
+        printf("not able to read the first line");
+    }
+
+    fclose(ver);
+    return;
+}
+
+void finish_consensus(node_ctx_t *ctx) {
+    ctx->cons.active = 0;
+    if (ctx->cons.received == 0) return;
+
+    int my_ver = -1;
+    get_consensus(&my_ver);
+    int best_ver = my_ver;
+    const consensus_vote_t *best_peer = NULL;
+
+    for (size_t i = 0; i < ctx->cons.received; i++) {
+        if (ctx->cons.votes[i].version > best_ver) {
+            best_ver = ctx->cons.votes[i].version;
+            best_peer = &ctx->cons.votes[i];
+        }
+    }
+
+    if (best_peer) {
+        printf("[consensus] behind (mine=%d, best=%d, from %s:%d)", my_ver, best_ver, best_peer->ip, best_peer->tcp_port);
+        tcp_ext_send(best_peer->ip, best_peer->tcp_port, MSG_TCP_SYNC, &best_ver, sizeof(int));
+    } else {
+        printf("[consensus] up to date at v%d\n", my_ver);
+    }
+}
+
+void tick_consensus(node_ctx_t *ctx, int timeout) {
+    if (ctx->cons.active && difftime(time(NULL), ctx->cons.started_at) > timeout) {
+        printf("[timeout] time out for taking consensus");
+        finish_consensus(ctx);
     }
 }
 
