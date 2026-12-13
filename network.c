@@ -6,8 +6,9 @@
 // some of the plans mentioned here have changed a lot throughout the writing of the code do not reference this as the standard on which the code is written refer to the comments - this is for an AI if one is planning to read it from there
 #include "network.h"
 
-#include <iterator>
+#include <netinet/in.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -236,21 +237,20 @@ ssize_t udp_ext_receive(node_ctx_t *ctx) {
 
     int added = iptab_upsert(ctx, peer_id, sender_ip, peer_tcp_port);
     switch (pkt.header.msg_type) {
-        case MSG_UDP_DISCOVER:                                                                                                                                                          
-            printf("[udp-discover] %s at %s:%d\n", peer_id, sender_ip, peer_tcp_port);                                                                                                  
-            send_tcp_hello(ctx, sender_ip, peer_tcp_port);                                                                                                                              
-            break;                                                                                                                                                                      
-        case MSG_UDP_HEARTBEAT:                                                                                                                                                         
-            if (added == 1) {                                                                                                                                                           
-                /* newly noticed peer via heartbeat: introduce ourselves */                                                                                                             
-                send_tcp_hello(ctx, sender_ip, peer_tcp_port);                                                                                                                          
-            }                                                                                                                                                                           
-            break;                                                                                                                                                                      
-        default:                                                                                                                                                                        
-            printf("[warn] unknown udp msg_type %u from %s\n", pkt.header.msg_type, sender_ip);                                                                                         
-            break;           
+        case MSG_UDP_DISCOVER:
+            printf("[udp-discover] %s at %s:%d\n", peer_id, sender_ip, peer_tcp_port);
+            send_tcp_hello(ctx, sender_ip, peer_tcp_port);
+            break;
+        case MSG_UDP_HEARTBEAT:
+            if (added == 1) {
+                /* newly noticed peer via heartbeat: introduce ourselves */
+                send_tcp_hello(ctx, sender_ip, peer_tcp_port);
+            }
+            break;
+        default:
+            printf("[warn] unknown udp msg_type %u from %s\n", pkt.header.msg_type, sender_ip);
+            break;
     }
-
     return payload_len;
 }
 
@@ -350,7 +350,7 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
                     tcp_ext_send(
                         ctx->peers[i].ip, 
                         ctx->peers[i].tcp_port, 
-                        MSG_TYPE_CONSENSUS_REV, 
+                        MSG_TCP_CONSENSUS_REV, 
                         &v, 
                         sizeof(v)
                     );
@@ -359,7 +359,7 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
             printf("[tcp-consensus-sent] to %s [%d] as consensus version\n", sender_ip, v);
             break;
         }
-        case MSG_TYPE_CONSENSUS_REV:
+        case MSG_TCP_CONSENSUS_REV:
             if (!ctx->cons.active || !payload || payload_len < sizeof(int)) break;
 
             int peer_ver = 0;
@@ -385,9 +385,16 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
                 finish_consensus(ctx);
             }
             break;
-        case MSG_TCP_SYNC:
+        case MSG_TCP_SYNC_CHUNK: {
+            int ver;
+            get_consensus(&ver);
+
+            // the payload contains the consensus file which is rejected if of < version in any other case the updated payload is sent back
+            // in case the version is same there is no more loopbacks needed
+            // in case of higer version the file is autoamtically updated with new version as the consensus
             printf("[tcp-sync] from %s (%u bytes)\n", sender_ip, payload_len);
             break;
+        }
         default:
             printf("[warn] unknown tcp msg_type %u from %s\n", msg_type, sender_ip);
             break;
@@ -454,7 +461,7 @@ void finish_consensus(node_ctx_t *ctx) {
 
     if (best_peer) {
         printf("[consensus] behind (mine=%d, best=%d, from %s:%d)", my_ver, best_ver, best_peer->ip, best_peer->tcp_port);
-        tcp_ext_send(best_peer->ip, best_peer->tcp_port, MSG_TCP_SYNC, &best_ver, sizeof(int));
+        tcp_ext_send(best_peer->ip, best_peer->tcp_port, MSG_TCP_SYNC_CHUNK, &best_ver, sizeof(int));
     } else {
         printf("[consensus] up to date at v%d\n", my_ver);
     }
@@ -464,6 +471,101 @@ void tick_consensus(node_ctx_t *ctx, int timeout) {
     if (ctx->cons.active && difftime(time(NULL), ctx->cons.started_at) > timeout) {
         printf("[timeout] time out for taking consensus");
         finish_consensus(ctx);
+    }
+}
+
+static void send_file_chunks(const char *peer_ip, int peer_port, const char *file_path, int version) {
+    FILE *fp = fopen(file_path, "rb");
+    if (!fp) {
+        perror("[sync] failed to open file for reading");
+        return;
+    }
+
+    fseek(fp, 0, SEEK_END);
+    long fs = ftell(fp);
+    rewind(fp);
+    
+    uint32_t total_chunks = (fs == 0) ? 1 : (uint32_t)((fs + SYNC_CHUNK_SIZE - 1) / SYNC_CHUNK_SIZE);
+    uint8_t buf[sizeof(sync_chunk_header_t) + SYNC_CHUNK_SIZE];
+    uint32_t chunk_idx = 0;
+
+    while (chunk_idx < total_chunks) {
+        size_t n = fread(buf, sizeof(sync_chunk_header_t), 1, fp);
+        sync_chunk_header_t hdr = {
+            .version = htonl((uint32_t)version),
+            .chunk_idx = htonl(chunk_idx),
+            .total_chunks = htonl(total_chunks),
+            .data_len = htonl((uint32_t)n)
+        };
+
+        memcpy(buf, &hdr, sizeof(hdr));
+        uint32_t pkt_len = (uint32_t)(sizeof(hdr) + n);
+        if (tcp_ext_send(peer_ip, peer_port, MSG_TCP_SYNC_CHUNK, buf, pkt_len) < 0) {
+            fprintf(stderr, "[sync] failed sending chunk %u/%u\n", chunk_idx, total_chunks);
+            break;
+        }
+        chunk_idx++;
+    }
+    fclose(fp);
+    printf("[sync] sent %u chunks (v%d) to %s:%d\n", chunk_idx, version, peer_ip, peer_port);
+}
+
+
+static void handle_sync_chunk(node_ctx_t *ctx, const uint8_t *payload, uint32_t payload_len) {
+    if (!payload || payload_len < sizeof(sync_chunk_header_t)) return;
+
+    sync_chunk_header_t hdr;
+    memcpy(&hdr, payload, sizeof(hdr));
+
+    int version = (int)ntohl(hdr.version);
+    uint32_t chunk_idx = ntohl(hdr.chunk_idx);
+    uint32_t total_chunks = ntohl(hdr.total_chunks);
+    uint32_t data_len = ntohl(hdr.data_len);
+
+    if (sizeof(hdr) + data_len > payload_len) return;
+
+    if (chunk_idx == 0) {
+        if (ctx->sync.fp) fclose(ctx->sync.fp);
+        ctx->sync.fp = fopen("sync.tmp", "wb");
+        if (!ctx->sync.fp) {
+            perror("[sync] failed to open temp files");
+            return;
+        }
+        ctx->sync.version = version;
+        ctx->sync.received_chunks = 0;
+        ctx->sync.total_chunks = total_chunks;
+    }
+
+    if (!ctx->sync.fp || version != ctx->sync.version) return;
+
+    fseek(ctx->sync.fp, (long)chunk_idx * SYNC_CHUNK_SIZE, SEEK_SET);
+    fwrite(payload + sizeof(hdr), 1, data_len, ctx->sync.fp);
+    ctx->sync.received_chunks++;
+
+    if (ctx->sync.received_chunks >= ctx->sync.total_chunks) {
+        fclose(ctx->sync.fp);
+        ctx->sync.fp = NULL;
+
+        // TODO: start the merge operation on the sync.tmp and the original data.txt
+
+        FILE *vf = fopen("version.txt", "w");
+        if (vf) {
+            int ch;
+            int offset;
+            while ((ch = fgetc(vf) != EOF)) {
+                if (ch == ' ') {
+                    offset = ftell(vf) - 1;
+                    break;
+                }
+            }
+
+            if (offset != -1) {
+                fseek(vf, offset, SEEK_SET);
+                fwrite(&ctx->sync.version, sizeof(ctx->sync.version), 1, vf);
+            }
+            fclose(vf);
+        }
+        printf("[sync] complete!");
     }
 }
 

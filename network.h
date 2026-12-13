@@ -5,6 +5,8 @@
 #define NETWORK_H
 
 #include <netinet/in.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <time.h>
 
 #define UDP_PORT 9999
@@ -14,6 +16,7 @@
 
 #define MAX_PAYLOAD_LEN 1024
 #define MAX_TCP_PAYLOAD (64*1024)
+#define SYNC_CHUNK_SIZE 4096
 #define MAX_PEERS 64
 #define NODE_ID_LEN 64
 
@@ -29,9 +32,8 @@ typedef enum {
     MSG_TCP_HELLO = 1,
     MSG_TCP_DATA = 2,
     MSG_TCP_CONSENSUS = 3, // this counts in for what the majority of the nodes say which file version they are using
-    MSG_TCP_SYNC = 4, // this is broadcasted from one node to all iptab nodes to try to sync and merge the file produced by the current node
-    // once the sync has been done by a majority of the node upon taking a consensus most of the nodes that disagreed to sync must also take this node as a forceful yes
-    MSG_TYPE_CONSENSUS_REV = 5
+    MSG_TCP_SYNC_CHUNK = 4, // this is for exchanging data protocol, it can only send the consensus file with each other in the payload
+    MSG_TCP_CONSENSUS_REV = 5
 } tcp_msg_type_t;
 
 typedef struct {
@@ -48,14 +50,21 @@ typedef struct {
     consensus_vote_t votes[MAX_PEERS];
 } consensus_state_t;
 
+typedef struct {
+    FILE *fp;
+    int version;
+    uint32_t received_chunks;
+    uint32_t total_chunks;
+} sync_state_t;
+
 #pragma pack(push, 1)
 typedef struct {
-    uint32_t magic;       // Magic number to validate packet
-    uint8_t  version;     // Protocol version
-    uint8_t  msg_type;    // Type of message (udp_msg_type_t)
-    uint16_t seq_num;     // Sequence number for tracking/deduplication
-    uint16_t payload_len; // Length of the following data
-    uint16_t checksum;    // Optional integrity check
+    uint32_t magic;
+    uint8_t version;
+    uint8_t msg_type;
+    uint16_t seq_num;
+    uint16_t payload_len;
+    uint16_t checksum;
 } udp_ext_header_t;
 
 typedef struct {
@@ -64,6 +73,13 @@ typedef struct {
     uint8_t msg_type;
     uint32_t payload_len;
 } tcp_ext_header_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t chunk_idx;
+    uint32_t total_chunks;
+    uint32_t data_len;
+} sync_chunk_header_t;
 #pragma pack(pop)
 
 typedef struct {
@@ -88,6 +104,7 @@ typedef struct {
     iptab_entry_t peers[MAX_PEERS];
     size_t peer_count;
     consensus_state_t cons;
+    sync_state_t sync;
 } node_ctx_t;
 
 int node_init(node_ctx_t *ctx, const char *node_id);
