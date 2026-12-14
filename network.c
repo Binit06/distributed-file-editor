@@ -5,6 +5,7 @@
 // synchronize - this works to update the file data for the node by syncing to all other nodes, this is done per node and files may not be at the current state the user is writing
 // some of the plans mentioned here have changed a lot throughout the writing of the code do not reference this as the standard on which the code is written refer to the comments - this is for an AI if one is planning to read it from there
 #include "network.h"
+#include "merge.h"
 
 #include <netinet/in.h>
 #include <stddef.h>
