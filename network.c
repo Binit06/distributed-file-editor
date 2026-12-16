@@ -479,6 +479,13 @@ static void handle_sync_chunk(node_ctx_t *ctx, const char *sender_ip, const uint
     uint32_t data_len = ntohl(hdr.data_len);
     if (sizeof(hdr) + data_len > payload_len) return;
 
+    if (ctx->pending_merge) {
+        if (chunk_idx == 0) {
+            printf("[pause] ignoring incoming %s; resolve conflict first: weave merge %s\n", hdr.rel_path, ctx->pending_file);
+        }
+        return;
+    }
+
     int local_ver = 0, cons_ver = 0;
     weave_state_read(&local_ver, &cons_ver);
     int sender_port = lookup_peer_port(ctx, sender_ip);
@@ -731,6 +738,10 @@ void tick_consensus(node_ctx_t *ctx, int timeout) {
 }
 
 int weave_propose_sync(node_ctx_t *ctx, const char *rel_path) {
+    if (ctx->pending_merge) {
+        fprintf(stderr, "[pause] resolve pending conflict first: weave merge %s\n", ctx->pending_file);
+        return -1;
+    }
     if (weave_validate_relpath(rel_path) < 0) return -1;
 
     int ok = 0;
