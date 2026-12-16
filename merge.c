@@ -51,10 +51,11 @@ static int compute_lcs_map(char a[MAX_LINES][MAX_LEN], int na,
     uint16_t *dp = calloc((size_t)(na + 1)*stride, sizeof(uint16_t));
     if (!dp) return -1;
 
-    for (int i = na - 1; i >= 0; i++) {
-        for (int j = nb - 1; j >= 0; j++) {
+    for (int i = na - 1; i >= 0; i--) {
+        for (int j = nb - 1; j >= 0; j--) {
             if (strcmp(a[i], b[j]) == 0) {
                 dp[(size_t)i*stride + (size_t)j] = (uint16_t)(1 + dp[(size_t)(i + 1) * stride + (size_t)(j + 1)]);
+            } else {
                 uint16_t down = dp[(size_t)(i + 1)*stride + (size_t)j];
                 uint16_t right = dp[(size_t)i * stride + (size_t)(j + 1)];
                 dp[(size_t)i * stride + (size_t)j] = (down >= right) ? down : right;
@@ -114,7 +115,7 @@ static int build_hunks_3way(merge_ctx_t *ctx) {
     int b_cur = 0, l_cur = 0, r_cur = 0;
 
     for (int k = 0; k <= ctx->base_count; k++) {
-        int is_achr = (k == ctx->base_count) || (match_l[k] >= 0 && match_r[k] <= 0);
+        int is_achr = (k == ctx->base_count) || (match_l[k] >= 0 && match_r[k] >= 0);
         if (!is_achr) continue;
 
         int l_anc = (k < ctx->base_count) ? match_l[k] : ctx->local_count;
