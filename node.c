@@ -28,8 +28,10 @@
 // a consensus works as the current version number is sent so that everyone can agree upon the same as a TCP request
 // once the majority of people have decide a version as there latest and agreed on the consensus
 // every node must update there consensus.ext.version by asking other nodes for the latest file versions allowing every other content to be updates as well
+#include "node.h"
 #include "ipc.h"
 #include "network.h"
+#include "workspace.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -38,11 +40,13 @@
 #include <string.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t running = 1;
+
 static void handle_sigint(int sig) {
     (void)sig;
     running = 0;
@@ -94,27 +98,56 @@ static void handle_ipc(node_ctx_t *ctx, int ipc_fd) {
     } else if (strcmp(line, "discover") == 0) {
         broadcast(ctx, MSG_UDP_DISCOVER);
         dprintf(client_fd, "[ok] discover broadcast sent\n");
+    } else if (strcmp(line, "status") == 0) {
+        int local_ver = -1, cons_ver = -1;
+        weave_state_read(&local_ver, &cons_ver);
+        dprintf(client_fd, "node: %s (%s:%d)\n", ctx->id, ctx->local_ip, ctx->tcp_port);
+        dprintf(client_fd, "version: local=%d consensus=%d\n", local_ver, cons_ver);
+        dprintf(client_fd, "peers: %zu\n", ctx->peer_count);
+        if (ctx->pending_merge) {
+            dprintf(client_fd, "conflict: %s (run: weave merge %s)\n", ctx->pending_file, ctx->pending_file);
+        }
+    } else if (strncmp(line, "sync ", 5) == 0) {
+        const char *file = line + 5;
+        if (weave_propose_sync(ctx, file) == 0) {
+            dprintf(client_fd, "[ok] sync proposed for %s\n", file);
+        } else {
+            dprintf(client_fd, "[fail] could not sync %s\n", file);
+        }
+    } else if (strncmp(line, "merged ", 7) == 0) {
+        const char *file = line + 7;
+        if (weave_notify_merged(ctx, file) == 0) {
+            dprintf(client_fd, "[ok] submitted merge result for %s\n", file);
+        } else {
+            dprintf(client_fd, "[fail] no pending merge for %s\n", file);
+        }
     } else if (strncmp(line, "send ", 5) == 0) {
         const char *msg = line + 5;
         broadcast_tcp_data(ctx, msg, (uint32_t)strlen(msg));
-        dprintf(client_fd, "[ok] snet: %s\n", msg);
+        dprintf(client_fd, "[ok] sent: %s\n", msg);
     } else if (strcmp(line, "quit") == 0) {
         dprintf(client_fd, "[ok] shutting down node '%s'\n", ctx->id);
         running = 0;
     } else if (line[0] != '\0') {
-        dprintf(client_fd, "Commands: peers | discover | send <text> | quit\n");
+        dprintf(client_fd, "unknown ipc command: %s\n", line);
     }
 
     close(client_fd);
 }
 
-int main(int argc, char **argv) {
-    // the node calls upon the network to first discover every node that is there in this subnet
-    // once the connection is established a discover request is sent from the node to tell all the other nodes that someone is there open the gates
-    // automatically the network has a recv action that when sees a udp request make a tcp call to the network to see if it is still there
-    // if so the node is added to the iptab
-    // the same happens on the other node as well when the connect request succeeds it also adds the sender ip to the ip tab
-    // now all of the nodes that responded to the discover know each other and can talk to each other
+static int write_pid_file(pid_t pid) {
+    FILE *fp = fopen(WEAVE_PID_FILE, "w");
+    if (!fp) return - 1;
+    fprintf(fp, "%ld\n", (long)pid);
+    return (fclose(fp) == 0) ? 0 : -1;
+}
+
+int weave_daemon(int foreground, const char *node_id) {
+    char root[1024];
+    if (weave_ws_find_root(root, sizeof(root)) < 0 || chdir(root) < 0) {
+        fprintf(stderr, "[fail] not a weave workspace (run 'weave init')\n");
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa = {0};
     sa.sa_handler = handle_sigint;
@@ -122,8 +155,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
 
     node_ctx_t ctx;
-    const char *custom_id = (argc > 1) ? argv[1] : NULL;
-    if (node_init(&ctx, custom_id) < 0) {
+    if (node_init(&ctx, node_id) < 0) {
         return 1;
     }
 
@@ -133,13 +165,38 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!foreground) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("[fail] fork");
+            close(ipc_fd);
+            node_cleanup(&ctx);
+            return 1;
+        }
+        if (pid > 0) {
+            write_pid_file(pid);
+            printf("[ok] weave daemon started in background (pid %ld)\n", (long)pid);
+            return 0;
+        }
+        setsid();
+        if (!freopen("/dev/null", "r", stdin) ||
+            !freopen(WEAVE_LOG_FILE, "a", stdout) ||
+            !freopen(WEAVE_LOG_FILE, "a", stderr)) {
+            _exit(1);
+        }
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        setvbuf(stderr, NULL, _IOLBF, 0);
+    } else {
+        write_pid_file(getpid());
+    }
+
     broadcast(&ctx, MSG_UDP_DISCOVER);
-    time_t last_hearbeat = time(NULL);
+    time_t last_heartbeat = time(NULL);
 
     struct pollfd fds[3] = {
         { .fd = ctx.udp_fd, .events = POLLIN },
         { .fd = ctx.tcp_fd, .events = POLLIN },
-        { .fd = ipc_fd, .events = POLLIN },
+        { .fd = ipc_fd, .events = POLLIN }
     };
 
     while (running) {
@@ -154,21 +211,22 @@ int main(int argc, char **argv) {
         if (fds[1].revents & POLLIN) tcp_ext_receive(&ctx);
         if (fds[2].revents & POLLIN) handle_ipc(&ctx, ipc_fd);
 
-        tick_consensus(&ctx, 3);
+        tick_consensus(&ctx, 5);
 
         time_t now = time(NULL);
-        if (difftime(now, last_hearbeat) >= HEARTBEAT_SEC) {
+        if (difftime(now, last_heartbeat) >= HEARTBEAT_SEC) {
             broadcast(&ctx, MSG_UDP_HEARTBEAT);
             iptab_prune(&ctx, PEER_TIMEOUT_SEC);
-            last_hearbeat = now;
+            last_heartbeat = now;
         }
     }
-    
+
     close(ipc_fd);
     char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     get_ipc_sock_path(sock_path, sizeof(sock_path));
     unlink(sock_path);
-    printf("\n[ok] shutting down node '%s' \n", ctx.id);
+    remove(WEAVE_PID_FILE);
+    printf("[ok] shutting down node '%s'\n", ctx.id);
     node_cleanup(&ctx);
     return 0;
-};
+}

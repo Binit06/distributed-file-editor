@@ -1,10 +1,8 @@
-// every udp has an inbuilt function that receives and sends the request
-// this header will extend the function to handle handshake and calling a discovery function whose implementation will be done in network.c
-//
 #ifndef NETWORK_H
 #define NETWORK_H
 
 #include <netinet/in.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -19,6 +17,7 @@
 #define SYNC_CHUNK_SIZE 4096
 #define MAX_PEERS 64
 #define NODE_ID_LEN 64
+#define REL_PATH_LEN 128
 
 #define HEARTBEAT_SEC 15
 #define PEER_TIMEOUT_SEC 45
@@ -31,20 +30,29 @@ typedef enum {
 typedef enum {
     MSG_TCP_HELLO = 1,
     MSG_TCP_DATA = 2,
-    MSG_TCP_CONSENSUS = 3, // this counts in for what the majority of the nodes say which file version they are using
-    MSG_TCP_SYNC_CHUNK = 4, // this is for exchanging data protocol, it can only send the consensus file with each other in the payload
-    MSG_TCP_CONSENSUS_REV = 5
+    MSG_TCP_CONSENSUS = 3,
+    MSG_TCP_CONSENSUS_REV = 4,
+    MSG_TCP_SYNC_REQ = 5,
+    MSG_TCP_SYNC_CHUNK = 6,
+    MSG_TCP_VOTE = 7,
+    MSG_TCP_COMMIT = 8
 } tcp_msg_type_t;
 
 typedef struct {
     char ip[INET_ADDRSTRLEN];
     int tcp_port;
     int version;
+    uint32_t hash;
+    int approve;
 } consensus_vote_t;
 
 typedef struct {
     int active;
+    int proposing;
     time_t started_at;
+    int target_version;
+    uint32_t target_hash;
+    char rel_path[REL_PATH_LEN];
     size_t expected;
     size_t received;
     consensus_vote_t votes[MAX_PEERS];
@@ -53,8 +61,11 @@ typedef struct {
 typedef struct {
     FILE *fp;
     int version;
+    uint32_t content_hash;
     uint32_t received_chunks;
     uint32_t total_chunks;
+    char rel_path[REL_PATH_LEN];
+    char sender_ip[INET_ADDRSTRLEN];
 } sync_state_t;
 
 #pragma pack(push, 1)
@@ -76,10 +87,30 @@ typedef struct {
 
 typedef struct {
     uint32_t version;
+    char rel_path[REL_PATH_LEN];
+} sync_req_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t content_hash;
     uint32_t chunk_idx;
     uint32_t total_chunks;
     uint32_t data_len;
+    char rel_path[REL_PATH_LEN];
 } sync_chunk_header_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t content_hash;
+    uint32_t approve;
+    char rel_path[REL_PATH_LEN];
+} sync_vote_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t content_hash;
+    char rel_path[REL_PATH_LEN];
+} sync_commit_t;
 #pragma pack(pop)
 
 typedef struct {
@@ -105,6 +136,12 @@ typedef struct {
     size_t peer_count;
     consensus_state_t cons;
     sync_state_t sync;
+
+    int pending_merge;
+    int pending_ver;
+    uint32_t pending_hash;
+    char pending_file[REL_PATH_LEN];
+    char pending_sender_ip[INET_ADDRSTRLEN];
 } node_ctx_t;
 
 int node_init(node_ctx_t *ctx, const char *node_id);
@@ -113,7 +150,6 @@ void node_cleanup(node_ctx_t *ctx);
 int iptab_upsert(node_ctx_t *ctx, const char *id, const char *ip, int tcp_port);
 void iptab_prune(node_ctx_t *ctx, int timeout_sec);
 void iptab_print(const node_ctx_t *ctx, int ipc_fd);
-int lookup_peer_port(const node_ctx_t *ctx, const char *ip);
 
 int udp_ext_create_socket(uint16_t bind_port, int timeout_ms);
 ssize_t udp_ext_broadcast(int sockfd, uint16_t dest_port, uint8_t msg_type, 
@@ -128,11 +164,8 @@ int tcp_ext_receive(node_ctx_t *ctx);
 void broadcast_tcp_data(const node_ctx_t *ctx, const void *data, uint32_t data_len);
 
 void start_consensus(node_ctx_t *ctx);
-void get_consensus(int *v);
-void finish_consensus(node_ctx_t *ctx);
 void tick_consensus(node_ctx_t *ctx, int timeout);
+int weave_propose_sync(node_ctx_t *ctx, const char *rel_path);
+int weave_notify_merged(node_ctx_t *ctx, const char *rel_path);
 
-
-void send_file_chunks(const char *peer_ip, int peer_port, const char *file_path, int version);
-void handle_sync_chunk(node_ctx_t *ctx, const char *sender_ip, const uint8_t *payload, uint32_t payload_len);
 #endif

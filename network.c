@@ -1,20 +1,13 @@
-// the basic idea with the network.c is to not to ping a speceific network but to send multiple packets to the entire network on port 9999, this port is used by the nodes and any device having a node has this port open, since all the needed devices are in the same network this becomes way easier to do and connect, this function does these jobs
-// heartbeat - it sends packet on the network to all the devices telling that there's a new node that want to join it
-// heartbeat-rev - this does the job of responding to a heartbeat and by broadcasting that yes your heartbeat has been accepted and you are the part of the iptab now
-// consensus - asks for consensus from the network on all the iptabs present (async function needs to wait until the consensus has been gathered)
-// synchronize - this works to update the file data for the node by syncing to all other nodes, this is done per node and files may not be at the current state the user is writing
-// some of the plans mentioned here have changed a lot throughout the writing of the code do not reference this as the standard on which the code is written refer to the comments - this is for an AI if one is planning to read it from there
 #include "network.h"
 #include "merge.h"
+#include "workspace.h"
 
-#include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -324,6 +317,306 @@ int tcp_ext_send(const char *peer_ip, int peer_port, uint8_t msg_type, const voi
     return 0;
 }
 
+static int lookup_peer_port(const node_ctx_t *ctx, const char *ip) {
+    for (size_t i = 0; i < ctx->peer_count; i++) {
+        if (strcmp(ctx->peers[i].ip, ip) == 0) {
+            return ctx->peers[i].tcp_port;
+        }
+    }
+
+    return -1;
+}
+
+static void make_base_path(const char *rel_path, char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/%s", WEAVE_BASE_DIR, rel_path);
+}
+
+static void make_incoming_path(const char *rel_path, char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/%s", WEAVE_INCOMING_DIR, rel_path);
+}
+
+
+static void send_file_chunks(const char *peer_ip, int peer_port,
+                             const char *rel_path, int version, uint32_t hash) {
+    FILE *fp = fopen(rel_path, "rb");
+    if (!fp) {
+        perror("[sync] open file for sending");
+        return;
+    }
+
+    fseek(fp, 0, SEEK_END);
+    long fs = ftell(fp);
+    rewind(fp);
+
+    uint32_t total_chunks = (fs <= 0) ? 1 : (uint32_t)((fs + SYNC_CHUNK_SIZE - 1) / SYNC_CHUNK_SIZE);
+    uint8_t buf[sizeof(sync_chunk_header_t) + SYNC_CHUNK_SIZE];
+    uint32_t chunk_idx = 0;
+
+    while (chunk_idx < total_chunks) {
+        size_t n = fread(buf + sizeof(sync_chunk_header_t), 1, SYNC_CHUNK_SIZE, fp);
+        sync_chunk_header_t hdr = {0};
+        hdr.version = htonl((uint32_t)version);
+        hdr.content_hash = htonl(hash);
+        hdr.chunk_idx = htonl(chunk_idx);
+        hdr.total_chunks = htonl(total_chunks);
+        hdr.data_len = htonl((uint32_t)n);
+        snprintf(hdr.rel_path, sizeof(hdr.rel_path), "%s", rel_path);
+
+        memcpy(buf, &hdr, sizeof(hdr));
+        uint32_t pkt_len = (uint32_t)(sizeof(hdr) + n);
+        if (tcp_ext_send(peer_ip, peer_port, MSG_TCP_SYNC_CHUNK, buf, pkt_len) < 0) {
+            fprintf(stderr, "[sync] failed chunk %u/%u to %s:%d\n",
+                    chunk_idx, total_chunks, peer_ip, peer_port);
+            break;
+        }
+        chunk_idx++;
+    }
+
+    fclose(fp);
+    printf("[sync] sent %s (v%d, %u chunks) to %s:%d\n",
+           rel_path, version, chunk_idx, peer_ip, peer_port);
+}
+
+
+static void send_vote(const char *peer_ip, int peer_port, const char *rel_path,
+                      int version, uint32_t hash, int approve) {
+    sync_vote_t vote = {0};
+    vote.version = htonl((uint32_t)version);
+    vote.content_hash = htonl(hash);
+    vote.approve = approve ? 1 : 0;
+    snprintf(vote.rel_path, sizeof(vote.rel_path), "%s", rel_path);
+    tcp_ext_send(peer_ip, peer_port, MSG_TCP_VOTE, &vote, sizeof(vote));
+}
+
+static void commit_version_locally(const char *rel_path, int version) {
+    char base_path[256];
+    make_base_path(rel_path, base_path, sizeof(base_path));
+    weave_copy_file(rel_path, base_path);
+    weave_state_write(version, version);
+    printf("[consensus] committed %s at v%d\n", rel_path, version);
+}
+
+static void broadcast_commit(const node_ctx_t *ctx, const char *rel_path,
+                             int version, uint32_t hash) {
+    sync_commit_t c = {0};
+    c.version = htonl((uint32_t)version);
+    c.content_hash = htonl(hash);
+    snprintf(c.rel_path, sizeof(c.rel_path), "%s", rel_path);
+
+    for (size_t i = 0; i < ctx->peer_count; i++) {
+        tcp_ext_send(ctx->peers[i].ip, ctx->peers[i].tcp_port,
+                     MSG_TCP_COMMIT, &c, sizeof(c));
+    }
+}
+
+static void finish_poll_consensus(node_ctx_t *ctx) {
+    ctx->cons.active = 0;
+    if (ctx->cons.received == 0) return;
+
+    int local_ver = 0, cons_ver = 0;
+    weave_state_read(&local_ver, &cons_ver);
+
+    int best_ver = cons_ver;
+    const consensus_vote_t *best_peer = NULL;
+    for (size_t i = 0; i < ctx->cons.received; i++) {
+        if (ctx->cons.votes[i].version > best_ver) {
+            best_ver = ctx->cons.votes[i].version;
+            best_peer = &ctx->cons.votes[i];
+        }
+    }
+
+    if (best_peer && ctx->cons.rel_path[0] != '\0') {
+        sync_req_t req = {0};
+        req.version = htonl((uint32_t)best_ver);
+        snprintf(req.rel_path, sizeof(req.rel_path), "%s", ctx->cons.rel_path);
+        tcp_ext_send(best_peer->ip, best_peer->tcp_port,
+                     MSG_TCP_SYNC_REQ, &req, sizeof(req));
+    }
+}
+
+
+static void handle_sync_chunk(node_ctx_t *ctx, const char *sender_ip, const uint8_t *payload, uint32_t payload_len) {
+    if (!payload || payload_len < sizeof(sync_chunk_header_t)) return;
+    sync_chunk_header_t hdr;
+    memcpy(&hdr, payload, sizeof(hdr));
+    hdr.rel_path[REL_PATH_LEN - 1] = '\0';
+
+    if (weave_validate_relpath(hdr.rel_path) < 0) return;
+
+    int version = (int)ntohl(hdr.version);
+    uint32_t content_hash = ntohl(hdr.content_hash);
+    uint32_t chunk_idx = ntohl(hdr.chunk_idx);
+    uint32_t total_chunks = ntohl(hdr.total_chunks);
+    uint32_t data_len = ntohl(hdr.data_len);
+
+    if (sizeof(hdr) + data_len > payload_len) return;
+
+    int local_ver = 0, cons_ver = 0;
+    weave_state_read(&local_ver, &cons_ver);
+    int sender_port = lookup_peer_port(ctx, sender_ip);
+
+    if (cons_ver >= 0 && version == cons_ver) return;
+    if (cons_ver >= 0 && version < cons_ver) {
+        if (chunk_idx == 0 && sender_port > 0) {
+            int ok = 0;
+            uint32_t h = weave_hash_file(hdr.rel_path, &ok);
+            if (ok) send_file_chunks(sender_ip, sender_port, hdr.rel_path, cons_ver, h);
+        }
+        return;
+    }
+
+    int have_local = (access(hdr.rel_path, F_OK) == 0);
+    if (have_local) {
+        int ok = 0;
+        uint32_t cur_hash = weave_hash_file(hdr.rel_path, &ok);
+        if (ok && cur_hash == content_hash) {
+            if (sender_port > 0) {
+                send_vote(sender_ip, sender_port, hdr.rel_path, version, cur_hash, 1);
+            }
+            return;
+        }
+    }
+
+    char inc_path[256];
+    make_incoming_path(hdr.rel_path, inc_path, sizeof(inc_path));
+
+    if (chunk_idx == 0) {
+        if (ctx->sync.fp) fclose(ctx->sync.fp);
+        if (weave_ensure_parent_dirs(inc_path) < 0) return;
+        ctx->sync.fp = fopen(inc_path, "wb");
+        if (!ctx->sync.fp) {
+            perror("[sync] open incmoing");
+            return;
+        }
+        ctx->sync.version = version;
+        ctx->sync.content_hash = content_hash;
+        ctx->sync.received_chunks = 0;
+        ctx->sync.total_chunks = total_chunks;
+        snprintf(ctx->sync.rel_path, sizeof(ctx->sync.rel_path), "%s", hdr.rel_path);
+        snprintf(ctx->sync.sender_ip, sizeof(ctx->sync.sender_ip), "%s", sender_ip);
+    }
+
+    if (!ctx->sync.fp || version != ctx->sync.version ||
+        strcmp(ctx->sync.rel_path, hdr.rel_path) != 0) {
+        return;
+    }
+
+    fseek(ctx->sync.fp, (long)chunk_idx * SYNC_CHUNK_SIZE, SEEK_SET);
+    if (data_len > 0) {
+        fwrite(payload + sizeof(hdr), 1, data_len, ctx->sync.fp);
+    }
+    ctx->sync.received_chunks++;
+
+    if (ctx->sync.received_chunks < ctx->sync.total_chunks) return;
+    fclose(ctx->sync.fp);
+    ctx->sync.fp = NULL;
+
+    int hash_ok = 0;
+    uint32_t got_hash = weave_hash_file(inc_path, &hash_ok);
+    if (!hash_ok || got_hash != ctx->sync.content_hash) {
+        fprintf(stderr, "[sync] checksum mismatch on %s\n", hdr.rel_path);
+        remove(inc_path);
+        return;
+    }
+
+    if (!have_local) {
+        if (weave_copy_file(inc_path, hdr.rel_path) < 0) return;
+        remove(inc_path);
+        weave_state_write(version, cons_ver);
+        if (sender_port > 0) {
+            send_vote(sender_ip, sender_port, hdr.rel_path, version, got_hash, 1);
+        }
+        printf("[sync] received new file %s (v%d)\n", hdr.rel_path, version);
+        return;
+    }
+
+    char base_path[256];
+    make_base_path(hdr.rel_path, base_path, sizeof(base_path));
+    const char *base_args = (access(base_path, F_OK) == 0) ? base_path : NULL;
+
+    int r = merge_auto(base_args, hdr.rel_path, inc_path, hdr.rel_path);
+    if (r == 1) {
+        ctx->pending_merge = 1;
+        ctx->pending_ver = version;
+        ctx->pending_hash = content_hash;
+        snprintf(ctx->pending_file, sizeof(ctx->pending_file), "%s", hdr.rel_path);
+        snprintf(ctx->pending_sender_ip, sizeof(ctx->pending_sender_ip), "%s", sender_ip);
+        printf("[conflict] %s needs manual merge -> weave merge %s\n", hdr.rel_path, hdr.rel_path);
+        return;
+    } else if (r < 0) {
+        fprintf(stderr, "[sync] merge error on %s\n", hdr.rel_path);
+        return;
+    }
+
+    remove(inc_path);
+    weave_state_write(version, cons_ver);
+
+    int ok2 = 0;
+    uint32_t merged_hash = weave_hash_file(hdr.rel_path, &ok2);
+    if (!ok2) return;
+
+    if (ctx->cons.active && ctx->cons.proposing &&
+        strcmp(ctx->cons.rel_path, hdr.rel_path) == 0 &&
+        version == ctx->cons.target_version) {
+        ctx->cons.target_hash = merged_hash;
+    }
+
+    if (sender_port > 0) {
+        if (merged_hash == content_hash) {
+            send_vote(sender_ip, sender_port, hdr.rel_path, version, merged_hash, 1);
+        } else {
+            send_file_chunks(sender_ip, sender_port, hdr.rel_path, version, merged_hash);
+        }
+    }
+    printf("[sync] auto-merged %s (v%d)\n", hdr.rel_path, version);
+}
+
+static void handle_vote(node_ctx_t *ctx, const char *sender_ip, const uint8_t *payload, uint32_t payload_len) {
+    if (!ctx->cons.active || !ctx->cons.proposing || 
+        !payload || payload_len < sizeof(sync_vote_t)) {
+        return;
+    }
+
+    sync_vote_t v;
+    memcpy(&v, payload, sizeof(v));
+    v.rel_path[REL_PATH_LEN - 1] = '\0';
+
+    int version = (int)ntohl(v.version);
+    uint32_t hash = ntohl(v.content_hash);
+    if (version != ctx->cons.target_version ||
+        hash != ctx->cons.target_hash ||
+        strcmp(v.rel_path, ctx->cons.rel_path) != 0) {
+        return;
+    }
+
+    for (size_t i = 0; i < ctx->cons.received; i++) {
+        if (strcmp(ctx->cons.votes[i].ip, sender_ip) == 0) return;
+    }
+
+    if (ctx->cons.received < MAX_PEERS) {
+        consensus_vote_t *slot = &ctx->cons.votes[ctx->cons.received++];
+        snprintf(slot->ip, sizeof(slot->ip), "%s", sender_ip);
+        slot->tcp_port = lookup_peer_port(ctx, sender_ip);
+        slot->version = version;
+        slot->hash = hash;
+        slot->approve = v.approve ? 1 : 0;
+    }
+
+    size_t yes = 1;
+    for (size_t i = 0; i < ctx->cons.received; i++) {
+        if (ctx->cons.votes[i].approve) yes++;
+    }
+
+    size_t total = ctx->peer_count + 1;
+    size_t majority = (total > 2) + 1;
+    if (yes >= majority) {
+        ctx->cons.active = 0;
+        ctx->cons.proposing = 0;
+        commit_version_locally(ctx->cons.rel_path, ctx->cons.target_version);
+        broadcast_commit(ctx, ctx->cons.rel_path, ctx->cons.target_version, ctx->cons.target_hash);
+    }
+}
+
 static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_type, const uint8_t *payload, uint32_t payload_len) {
     switch (msg_type) {
         case MSG_TCP_HELLO: {
@@ -339,70 +632,87 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
             printf("[tcp-data] %u bytes from %s: %.*s\n", payload_len, sender_ip, (int)payload_len, payload ? (const char *)payload : "");
             break;
         case MSG_TCP_CONSENSUS: {
-            printf("[tcp-consensus] from %s (%u bytes)\n", sender_ip, payload_len);
-            int v = -1;
-            get_consensus(&v);
-            if (v == -1) {
-                printf("[fail] node does not know correct versions");
-                return;
+            int local_ver = -1, cons_ver = -1;
+            if (weave_state_read(&local_ver, &cons_ver) < 0) return;
+            int peer_port = lookup_peer_port(ctx, sender_ip);
+            if (peer_port > 0) {
+                uint32_t net_ver = htonl((uint32_t)cons_ver);
+                tcp_ext_send(sender_ip, peer_port, MSG_TCP_CONSENSUS_REV, &net_ver, sizeof(net_ver));
             }
-            for (size_t i = 0; i < ctx->peer_count; i++) {
-                if (strcmp(ctx->peers[i].ip, sender_ip) == 0) {
-                    tcp_ext_send(
-                        ctx->peers[i].ip, 
-                        ctx->peers[i].tcp_port, 
-                        MSG_TCP_CONSENSUS_REV, 
-                        &v, 
-                        sizeof(v)
-                    );
-                }
-            }
-            printf("[tcp-consensus-sent] to %s [%d] as consensus version\n", sender_ip, v);
             break;
         }
-        case MSG_TCP_CONSENSUS_REV:
-            if (!ctx->cons.active || !payload || payload_len < sizeof(int)) break;
+        case MSG_TCP_CONSENSUS_REV: {
+            if (!ctx->cons.active || ctx->cons.proposing ||
+                !payload || payload_len < sizeof(uint32_t)) {
+                break;
+            }
+            uint32_t net_ver = 0;
+            memcpy(&net_ver, payload, sizeof(net_ver));
+            int peer_ver = (int)ntohl(net_ver);
 
-            int peer_ver = 0;
-            memcpy(&peer_ver, payload, sizeof(int));
-            for (size_t i = 0; i< ctx->cons.received; i++) {
+            for (size_t i = 0; i < ctx->cons.received; i++) {
                 if (strcmp(ctx->cons.votes[i].ip, sender_ip) == 0) return;
             }
 
             if (ctx->cons.received < MAX_PEERS) {
                 consensus_vote_t *vote = &ctx->cons.votes[ctx->cons.received++];
                 snprintf(vote->ip, sizeof(vote->ip), "%s", sender_ip);
+                vote->tcp_port = lookup_peer_port(ctx, sender_ip);
                 vote->version = peer_ver;
-
-                for (size_t i = 0; i < ctx->peer_count; i++) {
-                    if (strcmp(ctx->peers[i].ip, sender_ip) == 0) {
-                        vote->tcp_port = ctx->peers[i].tcp_port;
-                        break;
-                    }
-                }
             }
-            printf("[tcp-concensus-rev] %s voted %d", sender_ip, peer_ver);
             if (ctx->cons.received >= ctx->cons.expected) {
-                finish_consensus(ctx);
+                finish_poll_consensus(ctx);
             }
             break;
-        case MSG_TCP_SYNC_CHUNK: {
-            if (payload && payload_len == sizeof(int)) {
-                int req_ver = 0;
-                memcpy(&req_ver, payload, sizeof(int));
-                int my_ver = -1;
-                get_consensus(&my_ver);
-                int peer_port = lookup_peer_port(ctx, sender_ip);
-                if (my_ver >= req_ver && peer_port > 0) {
-                    send_file_chunks(sender_ip, peer_port, "data.txt", my_ver);
-                }
+        }
+        case MSG_TCP_SYNC_REQ: {
+            if (!payload || payload_len < sizeof(sync_req_t)) break;
+            sync_req_t req;
+            memcpy(&req, payload, sizeof(req));
+            req.rel_path[REL_PATH_LEN - 1]='\0';
+            if (weave_validate_relpath(req.rel_path) < 0) break;
+
+            int local_ver = -1, cons_ver = -1;
+            weave_state_read(&local_ver, &cons_ver);
+            int peer_port = lookup_peer_port(ctx, sender_ip);
+            int ok = 0;
+            uint32_t h = weave_hash_file(req.rel_path, &ok);
+            if (ok && peer_port > 0 && cons_ver >= (int)ntohl(req.version)) {
+                send_file_chunks(sender_ip, peer_port, req.rel_path, cons_ver, h);
+            }
+            break;
+        }
+        case MSG_TCP_SYNC_CHUNK:
+            handle_sync_chunk(ctx, sender_ip, payload, payload_len);
+            break;
+        case MSG_TCP_VOTE:
+            handle_vote(ctx, sender_ip, payload, payload_len);
+            break;
+        case MSG_TCP_COMMIT: {
+            if (!payload || payload_len < sizeof(sync_commit_t)) break;
+            sync_commit_t c;
+            memcpy(&c, payload, sizeof(c));
+            c.rel_path[REL_PATH_LEN - 1] = '\0';
+            if (weave_validate_relpath(c.rel_path) < 0) break;
+
+            int ver = (int)ntohl(c.version);
+            uint32_t exp_hash = ntohl(c.content_hash);
+            int ok = 0;
+            uint32_t my_hash = weave_hash_file(c.rel_path, &ok);
+            if (ok && my_hash == exp_hash) {
+                commit_version_locally(c.rel_path, ver);
             } else {
-                handle_sync_chunk(ctx, sender_ip, payload, payload_len);
+                int peer_port = lookup_peer_port(ctx, sender_ip);
+                if (peer_port > 0) {
+                    sync_req_t req = {0};
+                    snprintf(req.rel_path, sizeof(req.rel_path), "%s", c.rel_path);
+                    tcp_ext_send(sender_ip, peer_port, MSG_TCP_SYNC_REQ, &req, sizeof(req));
+                }
             }
             break;
         }
         default:
-            printf("[warn] unknown tcp msg_type %u from %s\n", msg_type, sender_ip);
+            printf("[warn] unknoooown person fuck him : %s", sender_ip);
             break;
     }
 }
@@ -411,6 +721,7 @@ void start_consensus(node_ctx_t *ctx) {
     if (ctx->peer_count == 0) return;
     memset(&ctx->cons, 0, sizeof(ctx->cons));
     ctx->cons.active = 1;
+    ctx->cons.proposing = 0;
     ctx->cons.started_at = time(NULL);
 
     for (size_t i = 0; i < ctx->peer_count; i++) {
@@ -418,203 +729,91 @@ void start_consensus(node_ctx_t *ctx) {
             ctx->cons.expected++;
         }
     }
-
-    if (ctx->cons.expected == 0) {
-        ctx->cons.active = 0;
-    }
-}
-
-void get_consensus(int *v) {
-    // its not important to care on what the entire networks consensus is what's important is what the peers think, those peers decision might change with the entire network later on and hence similaraly at the end everyone can get the correct document
-    FILE *ver = fopen("version.txt", "r");
-    if (ver == NULL) {
-        perror("[fail] no version file found the node is out of track");
-        return;
-    }
-
-    char line[32];
-    if (fgets(line, sizeof(line), ver) != NULL) {
-        char *space = strchr(line, ' ');
-        if (space != NULL) {
-            *v = atoi(space + 1);
-        } else {
-            *v = -1;
-        }
-        printf("first line: %s\n", line);
-    } else {
-        printf("not able to read the first line");
-    }
-
-    fclose(ver);
-    return;
-}
-
-void finish_consensus(node_ctx_t *ctx) {
-    ctx->cons.active = 0;
-    if (ctx->cons.received == 0) return;
-
-    int my_ver = -1;
-    get_consensus(&my_ver);
-    int best_ver = my_ver;
-    const consensus_vote_t *best_peer = NULL;
-
-    for (size_t i = 0; i < ctx->cons.received; i++) {
-        if (ctx->cons.votes[i].version > best_ver) {
-            best_ver = ctx->cons.votes[i].version;
-            best_peer = &ctx->cons.votes[i];
-        }
-    }
-
-    if (best_peer) {
-        printf("[consensus] behind (mine=%d, best=%d, from %s:%d)", my_ver, best_ver, best_peer->ip, best_peer->tcp_port);
-        tcp_ext_send(best_peer->ip, best_peer->tcp_port, MSG_TCP_SYNC_CHUNK, &best_ver, sizeof(int));
-    } else {
-        printf("[consensus] up to date at v%d\n", my_ver);
-    }
+    if (ctx->cons.expected == 0) ctx->cons.active = 0;
 }
 
 void tick_consensus(node_ctx_t *ctx, int timeout) {
-    if (ctx->cons.active && difftime(time(NULL), ctx->cons.started_at) > timeout) {
-        printf("[timeout] time out for taking consensus");
-        finish_consensus(ctx);
+    if (!ctx->cons.active) return;
+    if (difftime(time(NULL), ctx->cons.started_at) > timeout) {
+        if (ctx->cons.proposing) {
+            printf("[timeout] vote timed out for %s (v%d)\n", ctx->cons.rel_path, ctx->cons.target_version);
+            ctx->cons.active = 0;
+            ctx->cons.proposing = 0;
+        } else {
+            finish_poll_consensus(ctx);
+        }
     }
 }
 
-int lookup_peer_port(const node_ctx_t *ctx, const char *ip) {
+int weave_propose_sync(node_ctx_t *ctx, const char *rel_path) {
+    if (weave_validate_relpath(rel_path) < 0) return -1;
+
+    int ok = 0;
+    uint32_t hash = weave_hash_file(rel_path, &ok);
+    if (!ok) {
+        fprintf(stderr, "[sync] cannot read %s\n", rel_path);
+        return -1;
+    }
+
+    int local_ver = 0, cons_ver = 0;
+    if (weave_state_read(&local_ver, &cons_ver) < 0) {
+        local_ver = 0;
+        cons_ver = 0;
+    }
+
+    int next_ver = cons_ver + 1;
+    weave_state_write(next_ver, cons_ver);
+
+    if (ctx->peer_count == 0) {
+        commit_version_locally(rel_path, next_ver);
+        return 0;
+    }
+
+    memset(&ctx->cons, 0, sizeof(ctx->cons));
+    ctx->cons.active = 1;
+    ctx->cons.proposing = 1;
+    ctx->cons.started_at = time(NULL);
+    ctx->cons.target_version = next_ver;
+    ctx->cons.target_hash = hash;
+    ctx->cons.expected = ctx->peer_count;
+    snprintf(ctx->cons.rel_path, sizeof(ctx->cons.rel_path), "%s", rel_path);
+
     for (size_t i = 0; i < ctx->peer_count; i++) {
-        if (strcmp(ctx->peers[i].ip, ip) == 0) {
-            return ctx->peers[i].tcp_port;
-        }
+        send_file_chunks(ctx->peers[i].ip, ctx->peers[i].tcp_port, rel_path, next_ver, hash);
     }
-    return -1;
-}
-
-static int update_consensus_version(const char *path, int new_consensus_ver) {
-    FILE *vf = fopen(path, "r");
-    int local_ver = 0;
-
-    if (vf) {
-        char first[64];
-        if (fgets(first, sizeof(first), vf)) {
-            sscanf(first, "%d", &local_ver);
-        }
-        fclose(vf);
-    }
-    vf = fopen(path, "w");
-    if (!vf) return -1;
-    fprintf(vf, "%d %d\n", local_ver, new_consensus_ver);
-    fclose(vf);
     return 0;
 }
 
-void send_file_chunks(const char *peer_ip, int peer_port, const char *file_path, int version) {
-    FILE *fp = fopen(file_path, "rb");
-    if (!fp) {
-        perror("[sync] failed to open file for reading");
-        return;
+int weave_notify_merged(node_ctx_t *ctx, const char *rel_path) {
+    if (!ctx->pending_merge || strcmp(ctx->pending_file, rel_path) != 0) {
+        return -1;
     }
 
-    fseek(fp, 0, SEEK_END);
-    long fs = ftell(fp);
-    rewind(fp);
-    
-    uint32_t total_chunks = (fs == 0) ? 1 : (uint32_t)((fs + SYNC_CHUNK_SIZE - 1) / SYNC_CHUNK_SIZE);
-    uint8_t buf[sizeof(sync_chunk_header_t) + SYNC_CHUNK_SIZE];
-    uint32_t chunk_idx = 0;
+    char inc_path[256];
+    make_incoming_path(rel_path, inc_path, sizeof(inc_path));
+    remove(inc_path);
 
-    while (chunk_idx < total_chunks) {
-        size_t n = fread(buf + sizeof(sync_chunk_header_t), 1, SYNC_CHUNK_SIZE, fp);
-        sync_chunk_header_t hdr = {
-            .version = htonl((uint32_t)version),
-            .chunk_idx = htonl(chunk_idx),
-            .total_chunks = htonl(total_chunks),
-            .data_len = htonl((uint32_t)n)
-        };
+    int ok = 0;
+    uint32_t merged_hash = weave_hash_file(rel_path, &ok);
+    if (!ok) return -1;
 
-        memcpy(buf, &hdr, sizeof(hdr));
-        uint32_t pkt_len = (uint32_t)(sizeof(hdr) + n);
-        if (tcp_ext_send(peer_ip, peer_port, MSG_TCP_SYNC_CHUNK, buf, pkt_len) < 0) {
-            fprintf(stderr, "[sync] failed sending chunk %u/%u\n", chunk_idx, total_chunks);
-            break;
-        }
-        chunk_idx++;
-    }
-    fclose(fp);
-    printf("[sync] sent %u chunks (v%d) to %s:%d\n", chunk_idx, version, peer_ip, peer_port);
-}
+    int local_ver = 0, cons_ver = 0;
+    weave_state_read(&local_ver, &cons_ver);
+    weave_state_write(ctx->pending_ver, cons_ver);
 
-
-void handle_sync_chunk(node_ctx_t *ctx, const char *sender_ip, const uint8_t *payload, uint32_t payload_len) {
-    if (!payload || payload_len < sizeof(sync_chunk_header_t)) return;
-    const char *spath = "sync.tmp";
-    const char *opath = "data.txt";
-    const char *vpath = "version.txt";
-
-    sync_chunk_header_t hdr;
-    memcpy(&hdr, payload, sizeof(hdr));
-
-    int version = (int)ntohl(hdr.version);
-    uint32_t chunk_idx = ntohl(hdr.chunk_idx);
-    uint32_t total_chunks = ntohl(hdr.total_chunks);
-    uint32_t data_len = ntohl(hdr.data_len);
-
-    if (sizeof(hdr) + data_len > payload_len) return;
-
-    int my_ver = -1;
-    get_consensus(&my_ver);
-    int sender_port = lookup_peer_port(ctx, sender_ip);
-
-    if (my_ver != -1) {
-        if (version == my_ver) {
-            // base condition for stopping ping pong
-            return;
-        }
-        if (version < my_ver) {
-            // older version reject the changed not required mf
-            // take my new version you oldy
-            if (chunk_idx == 0 && sender_port > 0) {
-                send_file_chunks(sender_ip, sender_port, opath, my_ver);
-            }
-            return;
-        }
-    }
-
-    if (chunk_idx == 0) {
-        if (ctx->sync.fp) fclose(ctx->sync.fp);
-        ctx->sync.fp = fopen("sync.tmp", "wb");
-        if (!ctx->sync.fp) {
-            perror("[sync] failed to open temp files");
-            return;
-        }
-        ctx->sync.version = version;
-        ctx->sync.received_chunks = 0;
-        ctx->sync.total_chunks = total_chunks;
-    }
-
-    if (!ctx->sync.fp || version != ctx->sync.version) return;
-
-    fseek(ctx->sync.fp, (long)chunk_idx * SYNC_CHUNK_SIZE, SEEK_SET);
-    fwrite(payload + sizeof(hdr), 1, data_len, ctx->sync.fp);
-    ctx->sync.received_chunks++;
-
-    if (ctx->sync.received_chunks >= ctx->sync.total_chunks) {
-        fclose(ctx->sync.fp);
-        ctx->sync.fp = NULL;
-
-        int r = merge_auto(opath, spath, opath);
-        if (r == 1) {
-            printf("[fail] files not mergeable, need manual handling: ./tuimerge %s %s %s\n", opath, spath, opath);
-            return;
-        } else if (r < 0) {
-            fprintf(stderr, "[sync] merge I/O error\n");
-            return;
-        }
-        update_consensus_version(vpath, ctx->sync.version);
+    int sender_port = lookup_peer_port(ctx, ctx->pending_sender_ip);
         if (sender_port > 0) {
-            send_file_chunks(sender_ip, sender_port, opath, ctx->sync.version);
+        if (merged_hash == ctx->pending_hash) {
+            send_vote(ctx->pending_sender_ip, sender_port, rel_path,
+                      ctx->pending_ver, merged_hash, 1);
+        } else {
+            send_file_chunks(ctx->pending_sender_ip, sender_port, rel_path,
+                             ctx->pending_ver, merged_hash);
         }
-        printf("[sync] complete! (v%d)", ctx->sync.version);
     }
+
+    ctx->pending_merge = 0;
+    return 0;
 }
 
 int tcp_ext_receive(node_ctx_t *ctx) {
@@ -640,6 +839,7 @@ int tcp_ext_receive(node_ctx_t *ctx) {
         close(client_fd);
         return -1;
     }
+
     uint8_t *payload = NULL;
     if (payload_len > 0) {
         payload = malloc(payload_len + 1);
@@ -661,7 +861,7 @@ int tcp_ext_receive(node_ctx_t *ctx) {
 void broadcast_tcp_data(const node_ctx_t *ctx, const void *data, uint32_t data_len) {
     for (size_t i = 0; i < ctx->peer_count; i++) {
         if (tcp_ext_send(ctx->peers[i].ip, ctx->peers[i].tcp_port, MSG_TCP_DATA, data, data_len) < 0) {
-            fprintf(stderr, "[warn] failed sending data to %s (%s:%d)\n", ctx->peers[i].id, ctx->peers[i].ip, ctx->peers[i].tcp_port);
+            fprintf(stderr, "[fail] why are you even using this, this actually does nothing");
         }
     }
 }
@@ -687,16 +887,18 @@ int node_init(node_ctx_t *ctx, const char *node_id) {
     if (node_id && node_id[0] != '\0') {
         snprintf(ctx->id, sizeof(ctx->id), "%s", node_id);
     } else {
-        snprintf(ctx->id, sizeof(ctx->id), "%s:%d", ctx->local_ip, ctx-> tcp_port);
+        snprintf(ctx->id, sizeof(ctx->id), "%s:%d", ctx->local_ip, ctx->tcp_port);
     }
 
-    printf("[ok] node '%s' listening on tcp %s:%d (udp %d)\n", ctx->id, ctx->local_ip, ctx->tcp_port, UDP_PORT);
+    printf("[ok] node '%s' is listening on tcp %s:%d (udp %d)\n", ctx->id, ctx->local_ip, ctx->tcp_port, UDP_PORT);
     return 0;
 }
 
 void node_cleanup(node_ctx_t *ctx) {
     if (ctx->udp_fd >= 0) close(ctx->udp_fd);
     if (ctx->tcp_fd >= 0) close(ctx->tcp_fd);
+    if (ctx->sync.fp) fclose(ctx->sync.fp);
     ctx->udp_fd = -1;
     ctx->tcp_fd = -1;
+    ctx->sync.fp = NULL;
 }

@@ -1,37 +1,25 @@
 CC      := gcc
 CFLAGS  := -Wall -Wextra -Werror -std=c11 -D_POSIX_C_SOURCE=200809L -g -MMD -MP
-LDFLAGS :=
+LDFLAGS := -lncurses -ltinfo
 
-NODE_TARGET := node
-NODE_SRCS   := node.c network.c
-NODE_OBJS   := $(NODE_SRCS:.c=.o)
+TARGET := weave
+SRCS   := main.c node.c network.c merge.c tuimerge.c workspace.c
+OBJS   := $(SRCS:.c=.o)
+DEPS   := $(OBJS:.o=.d)
 
-CLI_TARGET  := node-cli
-CLI_SRCS    := node-cli.c
-CLI_OBJS    := $(CLI_SRCS:.c=.o)
+.PHONY: all clean install
 
-TARGETS     := $(NODE_TARGET) $(CLI_TARGET)
-OBJS        := $(NODE_OBJS) $(CLI_OBJS)
-DEPS        := $(OBJS:.o=.d)
+all: $(TARGET)
 
-.PHONY: all clean run run-cli
-
-all: $(TARGETS)
-
-$(NODE_TARGET): $(NODE_OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
-
-$(CLI_TARGET): $(CLI_OBJS)
+$(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-run: $(NODE_TARGET)
-	./$(NODE_TARGET)
-
-run-cli: $(CLI_TARGET)
-	./$(CLI_TARGET)
+install: $(TARGET)
+	install -d $(HOME)/.local/bin
+	install -m 755 $(TARGET) $(HOME)/.local/bin/$(TARGET)
 
 clean:
 	rm -f $(OBJS) $(DEPS) $(TARGETS)
