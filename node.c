@@ -211,12 +211,13 @@ int weave_daemon(int foreground, const char *node_id) {
         if (fds[1].revents & POLLIN) tcp_ext_receive(&ctx);
         if (fds[2].revents & POLLIN) handle_ipc(&ctx, ipc_fd);
 
-        tick_consensus(&ctx, 5);
+        tick_consensus(&ctx, 3);
 
         time_t now = time(NULL);
         if (difftime(now, last_heartbeat) >= HEARTBEAT_SEC) {
             broadcast(&ctx, MSG_UDP_HEARTBEAT);
             iptab_prune(&ctx, PEER_TIMEOUT_SEC);
+            start_consensus(&ctx);
             last_heartbeat = now;
         }
     }

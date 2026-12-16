@@ -34,8 +34,6 @@ typedef enum {
     MSG_TCP_CONSENSUS_REV = 4,
     MSG_TCP_SYNC_REQ = 5,
     MSG_TCP_SYNC_CHUNK = 6,
-    MSG_TCP_VOTE = 7,
-    MSG_TCP_COMMIT = 8
 } tcp_msg_type_t;
 
 typedef struct {
@@ -43,16 +41,12 @@ typedef struct {
     int tcp_port;
     int version;
     uint32_t hash;
-    int approve;
+    char rel_path[REL_PATH_LEN];
 } consensus_vote_t;
 
 typedef struct {
     int active;
-    int proposing;
     time_t started_at;
-    int target_version;
-    uint32_t target_hash;
-    char rel_path[REL_PATH_LEN];
     size_t expected;
     size_t received;
     consensus_vote_t votes[MAX_PEERS];
@@ -61,6 +55,7 @@ typedef struct {
 typedef struct {
     FILE *fp;
     int version;
+    time_t started_at;
     uint32_t content_hash;
     uint32_t received_chunks;
     uint32_t total_chunks;
@@ -93,24 +88,17 @@ typedef struct {
 typedef struct {
     uint32_t version;
     uint32_t content_hash;
+    char rel_path[REL_PATH_LEN];
+} consensus_reply_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t content_hash;
     uint32_t chunk_idx;
     uint32_t total_chunks;
     uint32_t data_len;
     char rel_path[REL_PATH_LEN];
 } sync_chunk_header_t;
-
-typedef struct {
-    uint32_t version;
-    uint32_t content_hash;
-    uint32_t approve;
-    char rel_path[REL_PATH_LEN];
-} sync_vote_t;
-
-typedef struct {
-    uint32_t version;
-    uint32_t content_hash;
-    char rel_path[REL_PATH_LEN];
-} sync_commit_t;
 #pragma pack(pop)
 
 typedef struct {
@@ -137,11 +125,18 @@ typedef struct {
     consensus_state_t cons;
     sync_state_t sync;
 
+    char tracked_file[REL_PATH_LEN];
+
     int pending_merge;
     int pending_ver;
     uint32_t pending_hash;
     char pending_file[REL_PATH_LEN];
     char pending_sender_ip[INET_ADDRSTRLEN];
+
+    int pull_active;
+    int pull_ver;
+    uint32_t pull_hash;
+    char pull_file[REL_PATH_LEN];
 } node_ctx_t;
 
 int node_init(node_ctx_t *ctx, const char *node_id);
