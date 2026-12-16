@@ -1,6 +1,7 @@
 #include "merge.h"
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static char local_lines[MAX_LINES][MAX_LEN];
@@ -163,12 +164,12 @@ int is_line_merged(int l) {
 
 int is_mergeable(const char *path1, const char *path2) {
     FILE *p1 = fopen(path1, "r");
-    if (p1 < 0) {
+    if (p1 == NULL) {
         printf("[fail] failed to open %s", path1);
         return 1;
     }
     FILE *p2 = fopen(path2, "r");
-    if (p1 < 0) {
+    if (p2 == NULL) {
         printf("[fail] failed to open %s", path2);
         return 1;
     }
@@ -181,7 +182,7 @@ int is_mergeable(const char *path1, const char *path2) {
             printf("[fail] do not match");
             fclose(p1);
             fclose(p2);
-            return 0;
+            return 1;
         }
     }
 
@@ -190,4 +191,38 @@ int is_mergeable(const char *path1, const char *path2) {
     fclose(p2);
 
     return result;
+}
+
+int merge_ctx_has_conflicts(const merge_ctx_t *ctx) {
+    int tot = ctx->local_count > ctx->remote_count ? ctx->local_count : ctx->remote_count;
+    for (int i = 0; i < tot; i++) {
+        if (merge_ctx_conflict_check(ctx, i) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int merge_auto(const char *local_path, const char *remote_path, const char *out_path) {
+    merge_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) return -1;
+
+    if (merge_ctx_load(ctx, local_path, remote_path) < 0) {
+        free(ctx);
+        return -1;
+    }
+
+    if (merge_ctx_has_conflicts(ctx)) {
+        free(ctx);
+        return 1;
+    }
+
+    int tot = ctx->local_count > ctx->remote_count ? ctx->local_count : ctx->remote_count;
+    for (int l = 0; l < tot; l++) {
+        merge_ctx_line(ctx, l);
+    }
+
+    int rc = merge_ctx_save(ctx, out_path);
+    free(ctx);
+    return (rc == 0) ? 0 : -1;
 }

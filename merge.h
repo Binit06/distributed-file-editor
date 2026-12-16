@@ -23,20 +23,28 @@ typedef enum {
     STATE_ACCEPT_BOTH
 } line_state_t;
 
-int conflict_check(int l);
-int is_mergeable(const char *path1, const char *path2);
-void merge(int l);
-void conflict_action(merge_defs *def);
-int revert_line(int l);
+typedef struct {
+    char local_lines[MAX_LINES][MAX_LEN];
+    char remote_lines[MAX_LINES][MAX_LEN];
+    char merged_lines[MAX_LINES][MAX_LEN];
+    int local_count;
+    int remote_count;
+    int merged_count;
+    line_state_t line_states[MAX_LINES];
+    int merged_source_line[MAX_LINES*2];
+} merge_ctx_t;
 
-int load_files(const char *path1, const char *path2);
-int save_merged(const char *out);
-int get_total_lines();
-int get_local_count();
-int get_remote_count();
-int get_merged_count();
-const char *get_local_line(int l);
-const char *get_remote_line(int l);
-const char *get_merged_line(int l);
+int  merge_ctx_load(merge_ctx_t *ctx, const char *local_path, const char *remote_path);
+int  merge_ctx_save(const merge_ctx_t *ctx, const char *out_path);
+int  merge_ctx_conflict_check(const merge_ctx_t *ctx, int l);
+void merge_ctx_line(merge_ctx_t *ctx, int l);
+void merge_ctx_action(merge_ctx_t *ctx, const merge_defs *def);
+int  merge_ctx_revert(merge_ctx_t *ctx, int l);
+int  merge_ctx_has_conflicts(const merge_ctx_t *ctx);
 
+// one shot merge
+// 0 - cleanly merged and saved
+// 1 - conflicts exist
+// -1 - file I/O operations failed
+int merge_auto(const char *local_path, const char *remote_path, const char *out_path);
 #endif

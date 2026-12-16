@@ -387,13 +387,18 @@ static void tcp_recv_action(node_ctx_t *ctx, const char *sender_ip, uint8_t msg_
             }
             break;
         case MSG_TCP_SYNC_CHUNK: {
-            int ver;
-            get_consensus(&ver);
-
-            // the payload contains the consensus file which is rejected if of < version in any other case the updated payload is sent back
-            // in case the version is same there is no more loopbacks needed
-            // in case of higer version the file is autoamtically updated with new version as the consensus
-            printf("[tcp-sync] from %s (%u bytes)\n", sender_ip, payload_len);
+            if (payload && payload_len == sizeof(int)) {
+                int req_ver = 0;
+                memcpy(&req_ver, payload, sizeof(int));
+                int my_ver = -1;
+                get_consensus(&my_ver);
+                int peer_port = lookup_peer_port(ctx, sender_ip);
+                if (my_ver >= req_ver && peer_port > 0) {
+                    send_file_chunks(sender_ip, peer_port, "data.txt", my_ver);
+                }
+            } else {
+                handle_sync_chunk(ctx, sender_ip, payload, payload_len);
+            }
             break;
         }
         default:
@@ -475,7 +480,34 @@ void tick_consensus(node_ctx_t *ctx, int timeout) {
     }
 }
 
-static void send_file_chunks(const char *peer_ip, int peer_port, const char *file_path, int version) {
+int lookup_peer_port(const node_ctx_t *ctx, const char *ip) {
+    for (size_t i = 0; i < ctx->peer_count; i++) {
+        if (strcmp(ctx->peers[i].ip, ip) == 0) {
+            return ctx->peers[i].tcp_port;
+        }
+    }
+    return -1;
+}
+
+static int update_consensus_version(const char *path, int new_consensus_ver) {
+    FILE *vf = fopen(path, "r");
+    int local_ver = 0;
+
+    if (vf) {
+        char first[64];
+        if (fgets(first, sizeof(first), vf)) {
+            sscanf(first, "%d", &local_ver);
+        }
+        fclose(vf);
+    }
+    vf = fopen(path, "w");
+    if (!vf) return -1;
+    fprintf(vf, "%d %d\n", local_ver, new_consensus_ver);
+    fclose(vf);
+    return 0;
+}
+
+void send_file_chunks(const char *peer_ip, int peer_port, const char *file_path, int version) {
     FILE *fp = fopen(file_path, "rb");
     if (!fp) {
         perror("[sync] failed to open file for reading");
@@ -491,7 +523,7 @@ static void send_file_chunks(const char *peer_ip, int peer_port, const char *fil
     uint32_t chunk_idx = 0;
 
     while (chunk_idx < total_chunks) {
-        size_t n = fread(buf, sizeof(sync_chunk_header_t), 1, fp);
+        size_t n = fread(buf + sizeof(sync_chunk_header_t), 1, SYNC_CHUNK_SIZE, fp);
         sync_chunk_header_t hdr = {
             .version = htonl((uint32_t)version),
             .chunk_idx = htonl(chunk_idx),
@@ -512,8 +544,11 @@ static void send_file_chunks(const char *peer_ip, int peer_port, const char *fil
 }
 
 
-static void handle_sync_chunk(node_ctx_t *ctx, const uint8_t *payload, uint32_t payload_len) {
+void handle_sync_chunk(node_ctx_t *ctx, const char *sender_ip, const uint8_t *payload, uint32_t payload_len) {
     if (!payload || payload_len < sizeof(sync_chunk_header_t)) return;
+    const char *spath = "sync.tmp";
+    const char *opath = "data.txt";
+    const char *vpath = "version.txt";
 
     sync_chunk_header_t hdr;
     memcpy(&hdr, payload, sizeof(hdr));
@@ -524,6 +559,25 @@ static void handle_sync_chunk(node_ctx_t *ctx, const uint8_t *payload, uint32_t 
     uint32_t data_len = ntohl(hdr.data_len);
 
     if (sizeof(hdr) + data_len > payload_len) return;
+
+    int my_ver = -1;
+    get_consensus(&my_ver);
+    int sender_port = lookup_peer_port(ctx, sender_ip);
+
+    if (my_ver != -1) {
+        if (version == my_ver) {
+            // base condition for stopping ping pong
+            return;
+        }
+        if (version < my_ver) {
+            // older version reject the changed not required mf
+            // take my new version you oldy
+            if (chunk_idx == 0 && sender_port > 0) {
+                send_file_chunks(sender_ip, sender_port, opath, my_ver);
+            }
+            return;
+        }
+    }
 
     if (chunk_idx == 0) {
         if (ctx->sync.fp) fclose(ctx->sync.fp);
@@ -547,26 +601,19 @@ static void handle_sync_chunk(node_ctx_t *ctx, const uint8_t *payload, uint32_t 
         fclose(ctx->sync.fp);
         ctx->sync.fp = NULL;
 
-        // TODO: start the merge operation on the sync.tmp and the original data.txt
-
-        FILE *vf = fopen("version.txt", "w");
-        if (vf) {
-            int ch;
-            int offset;
-            while ((ch = fgetc(vf) != EOF)) {
-                if (ch == ' ') {
-                    offset = ftell(vf) - 1;
-                    break;
-                }
-            }
-
-            if (offset != -1) {
-                fseek(vf, offset, SEEK_SET);
-                fwrite(&ctx->sync.version, sizeof(ctx->sync.version), 1, vf);
-            }
-            fclose(vf);
+        int r = merge_auto(opath, spath, opath);
+        if (r == 1) {
+            printf("[fail] files not mergeable, need manual handling: ./tuimerge %s %s %s\n", opath, spath, opath);
+            return;
+        } else if (r < 0) {
+            fprintf(stderr, "[sync] merge I/O error\n");
+            return;
         }
-        printf("[sync] complete!");
+        update_consensus_version(vpath, ctx->sync.version);
+        if (sender_port > 0) {
+            send_file_chunks(sender_ip, sender_port, opath, ctx->sync.version);
+        }
+        printf("[sync] complete! (v%d)", ctx->sync.version);
     }
 }
 
