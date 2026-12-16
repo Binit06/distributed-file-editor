@@ -184,8 +184,7 @@ int merge_ctx_load(merge_ctx_t *ctx, const char *base_path,
             ctx->has_base = 1;
         }
     }
-
-    return 0;
+    return ctx->has_base ? build_hunks_3way(ctx) : build_hunks_2way(ctx);
 }
 
 int merge_ctx_save(const merge_ctx_t *ctx, const char *out_path) {
