@@ -132,20 +132,6 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "merge") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "usage: weave sync <file>\n");
-            return 1;
-        }
-        char buf[256];
-        int n = snprintf(buf, sizeof(buf), "sync %s", argv[2]);
-        if (n < 0 || n >= (int)sizeof(buf)) {
-            fprintf(stderr, "[fail] path too long\n");
-            return 1;
-        }
-
-        return send_cmd(buf) < 0 ? 1 : 0;
-    }
-    if (strcmp(cmd, "merge") == 0) {
-        if (argc < 3) {
             fprintf(stderr, "usage: weave merge <file>\n");
             return 1;
         }

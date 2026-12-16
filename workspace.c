@@ -47,8 +47,9 @@ int weave_ws_find_root(char *root_out, size_t size) {
         struct stat st;
         if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode)) {
             snprintf(root_out, size, "%s", cur);
+            return 0;
         }
-        char *slash = strchr(cur, '/');
+        char *slash = strrchr(cur, '/');
         if (!slash) return -1;
         if (slash == cur) {
             if (strcmp(cur, "/") == 0) return -1;
