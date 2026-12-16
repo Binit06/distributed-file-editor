@@ -1,13 +1,15 @@
 #include "merge.h"
 
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void add_merged_line(merge_ctx_t *ctx, const char *line, int source_l) {
+static void add_merged_line(merge_ctx_t *ctx, const char *line, int source_hunk) {
     if (ctx->merged_count < MAX_LINES * 2) {
         snprintf(ctx->merged_lines[ctx->merged_count], MAX_LEN, "%s", line);
-        ctx->merged_source_line[ctx->merged_count] = source_l;
+        ctx->merged_source_hunk[ctx->merged_count] = source_hunk;
         ctx->merged_count++;
     }
 }
@@ -30,39 +32,137 @@ static int read_lines(const char *path, char lines[MAX_LINES][MAX_LEN]) {
     fclose(fp);
     return cnt;
 }
-
-static int lines_eq(int has1, const char *s1, int has2, const char *s2) {
-    if (has1 != has2) return 0;
-    if (!has1) return 1;
-
-    return strcmp(s1, s2) == 0;
+static int range_eq(char a[MAX_LINES][MAX_LEN], int a0, int a1,
+                    char b[MAX_LINES][MAX_LEN], int b0, int b1) {
+    if ((a1 - a0) != (b1 - b0)) return 0;
+    for (int i = 0; i < (a1 - a0); i++) {
+        if (strcmp(a[a0 + i], b[b0 + i]) != 0) return 0;
+    }
+    return 1;
 }
 
-static int resolve_clean_line(const merge_ctx_t *ctx, int l, const char **out_line) {
-    int has_l = (l >= 0 && l < ctx->local_count);
-    int has_r = (l >= 0 && l < ctx->remote_count);
-    int has_b = (ctx->has_base && l >= 0 && l < ctx->base_count);
+static int compute_lcs_map(char a[MAX_LINES][MAX_LEN], int na,
+                           char b[MAX_LINES][MAX_LEN], int nb,
+                           int match_a[MAX_LINES]) {
+    for (int i = 0; i < na; i++) match_a[i] = -1;
+    if (na == 0 || nb == 0) return 0;
 
-    const char *ls = has_l ? ctx->local_lines[l] : "";
-    const char *rs = has_r ? ctx->remote_lines[l] : "";
-    const char *bs = has_b ? ctx->base_lines[l] : "";
+    size_t stride = (size_t)nb + 1;
+    uint16_t *dp = calloc((size_t)(na + 1)*stride, sizeof(uint16_t));
+    if (!dp) return -1;
 
-    if (lines_eq(has_l, ls, has_r, rs)) {
-        *out_line = has_l ? ls : NULL;
-        return 0;
+    for (int i = na - 1; i >= 0; i++) {
+        for (int j = nb - 1; j >= 0; j++) {
+            if (strcmp(a[i], b[j]) == 0) {
+                dp[(size_t)i*stride + (size_t)j] = (uint16_t)(1 + dp[(size_t)(i + 1) * stride + (size_t)(j + 1)]);
+                uint16_t down = dp[(size_t)(i + 1)*stride + (size_t)j];
+                uint16_t right = dp[(size_t)i * stride + (size_t)(j + 1)];
+                dp[(size_t)i * stride + (size_t)j] = (down >= right) ? down : right;
+            }
+        }
     }
 
-    if (ctx->has_base && lines_eq(has_l, ls, has_b, bs)) {
-        *out_line = has_r ? rs : NULL;
-        return 0;
+    int i = 0, j = 0;
+    while (i < na && j < nb) {
+        if (strcmp(a[i], b[j]) == 0) {
+            match_a[i] = j;
+            i++;
+            j++;
+        } else if (dp[(size_t)(i + 1)*stride + (size_t)j] >=
+                   dp[(size_t)i * stride + (size_t)(j + 1)]) {
+            i++;
+        } else {
+            j++;
+        }
     }
 
-    if (ctx->has_base && lines_eq(has_r, rs, has_b, bs)) {
-        *out_line = has_l ? ls : NULL;
-        return 0;
+    free(dp);
+    return 0;
+}
+
+static void push_hunk(merge_ctx_t *ctx, int l0, int l1, int r0, int r1, int conflict, int auto_from_remote) {
+    if (l0 == l1 && r0 == r1) return;
+
+    if (!conflict && ctx->hunk_count > 0) {
+        merge_hunk_t *prev = &ctx->hunks[ctx->hunk_count - 1];
+        if (!prev->conflict && prev->auto_from_remote == auto_from_remote && prev->l_end == l0 && prev->r_end == r0) {
+            prev->l_end = l1;
+            prev->r_end = r1;
+            return;
+        }
     }
 
-    return 1;
+    if (ctx->hunk_count < MAX_HUNKS) {
+        merge_hunk_t *h = &ctx->hunks[ctx->hunk_count++];
+        h->l_start = l0;
+        h->l_end = l1;
+        h->r_start = r0;
+        h->r_end = r1;
+        h->conflict = conflict;
+        h->auto_from_remote = auto_from_remote;
+        h->applied = 0;
+    }
+}
+
+static int build_hunks_3way(merge_ctx_t *ctx) {
+    int match_l[MAX_LINES];
+    int match_r[MAX_LINES];
+    if (compute_lcs_map(ctx->base_lines, ctx->base_count, ctx->local_lines, ctx->local_count, match_l) < 0 || compute_lcs_map(ctx->base_lines, ctx->base_count, ctx->remote_lines, ctx->remote_count, match_r) < 0) {
+        return -1;
+    }
+
+    int b_cur = 0, l_cur = 0, r_cur = 0;
+
+    for (int k = 0; k <= ctx->base_count; k++) {
+        int is_achr = (k == ctx->base_count) || (match_l[k] >= 0 && match_r[k] <= 0);
+        if (!is_achr) continue;
+
+        int l_anc = (k < ctx->base_count) ? match_l[k] : ctx->local_count;
+        int r_anc = (k < ctx->base_count) ? match_r[k] : ctx->remote_count;
+
+        if (range_eq(ctx->local_lines, l_cur, l_anc, ctx->remote_lines, r_cur, r_anc)) {
+            push_hunk(ctx, l_cur, l_anc, r_cur, r_anc, 0, 0);
+        } else if (range_eq(ctx->local_lines, l_cur, l_anc, ctx->base_lines, b_cur, k)) {
+            push_hunk(ctx, l_cur, l_anc, r_cur, r_anc, 0, 1);
+        } else if (range_eq(ctx->remote_lines, r_cur, r_anc, ctx->base_lines, b_cur, k)) {
+            push_hunk(ctx, l_cur, l_anc, r_cur, r_anc, 0, 0);
+        } else {
+            push_hunk(ctx, l_cur, l_anc, r_cur, r_anc, 1, 0);
+        }
+
+        if (k < ctx->base_count) {
+            push_hunk(ctx, l_anc, l_anc + 1, r_anc, r_anc + 1, 0, 0);
+            b_cur = k + 1;
+            l_cur = l_anc + 1;
+            r_cur = r_anc + 1;
+        }
+    }
+    return 0;
+}
+
+static int build_hunks_2way(merge_ctx_t *ctx) {
+    int match_l[MAX_LINES];
+    if (compute_lcs_map(ctx->local_lines, ctx->local_count,                  
+                        ctx->remote_lines, ctx->remote_count, match_l) < 0) {
+        return -1;
+    }
+
+    int l_cur = 0, r_cur = 0;
+    for (int i = 0; i <= ctx->local_count; i++) {
+        int is_anchor = (i == ctx->local_count) || (match_l[i] >= 0);        
+        if (!is_anchor) continue;                                            
+                                                                             
+        int r_anc = (i < ctx->local_count) ? match_l[i] : ctx->remote_count; 
+        if (l_cur < i || r_cur < r_anc) {                                    
+            push_hunk(ctx, l_cur, i, r_cur, r_anc, 1, 0);                    
+        }                                                                    
+        if (i < ctx->local_count) {
+            push_hunk(ctx, i, i + 1, r_anc, r_anc + 1, 0, 0);
+            l_cur = i + 1;                                                   
+        r_cur = r_anc + 1;
+        }
+    }
+    return 0;                                                                
 }
 
 int merge_ctx_load(merge_ctx_t *ctx, const char *base_path,
@@ -101,16 +201,75 @@ int merge_ctx_save(const merge_ctx_t *ctx, const char *out_path) {
     return (fclose(fp) == 0) ? 0 : -1;
 }
 
-int merge_ctx_total_lines(const merge_ctx_t *ctx) {
-    int tot = ctx->local_count > ctx->remote_count
-        ? ctx->local_count
-        : ctx->remote_count;
+int merge_ctx_auto_hunk(merge_ctx_t *ctx, int h_idx) {
+    if (!ctx || h_idx < 0 || h_idx >= ctx->hunk_count) return 0;             
+    merge_hunk_t *h = &ctx->hunks[h_idx];                                    
+    if (h->applied) return 0;
+    if (h->conflict) return 1;
 
-    if (ctx->has_base && ctx->base_count > tot) {
-        tot = ctx->base_count;
+    if (h->auto_from_remote) {
+        for (int r = h->r_start; r < h->r_end; r++) {
+            add_merged_line(ctx, ctx->remote_lines[r], h_idx);
+        }
+    } else {
+        for (int l = h->l_start; l < h->l_end; l++) {
+        add_merged_line(ctx, ctx->local_lines[l], h_idx);
+        }
+    }
+    h->applied = 1;
+    return 0;
+}
+
+void merge_ctx_resolve_hunk(merge_ctx_t *ctx, int h_idx, action_t act) {
+    if (!ctx || h_idx < 0 || h_idx >= ctx->hunk_count) return;
+    merge_hunk_t *h = &ctx->hunks[h_idx];
+    if (h->applied) return;
+                                                                             
+    switch (act) {
+        case ACCEPT_INCOMING:
+            for (int r = h->r_start; r < h->r_end; r++) {
+                add_merged_line(ctx, ctx->remote_lines[r], h_idx);
+            }
+            h->applied = 1;
+        break;
+        case REJECT_INCOMING:
+            for (int l = h->l_start; l < h->l_end; l++) {
+                add_merged_line(ctx, ctx->local_lines[l], h_idx);
+            }
+            h->applied = 1;
+            break;
+        case ACCEPT_BOTH:
+            for (int l = h->l_start; l < h->l_end; l++) {
+                add_merged_line(ctx, ctx->local_lines[l], h_idx);
+            }
+            for (int r = h->r_start; r < h->r_end; r++) {
+                add_merged_line(ctx, ctx->remote_lines[r], h_idx);
+            }
+            h->applied = 1;
+            break;
+        default:
+        break;
+    }
+}
+
+int merge_ctx_revert_hunk(merge_ctx_t *ctx, int h_idx) {
+    if (!ctx || h_idx < 0 || h_idx >= ctx->hunk_count || !ctx->hunks[h_idx].applied) {
+        return -1;
     }
 
-    return tot;
+    int widx = 0;
+    for (int read_idx = 0; read_idx < ctx->merged_count; read_idx++) {
+        if (ctx->merged_source_hunk[read_idx] != h_idx) {
+            if (widx != read_idx) {                    
+                memcpy(ctx->merged_lines[widx], ctx->merged_lines[read_idx], MAX_LEN);
+                ctx->merged_source_hunk[widx] = ctx->merged_source_hunk[read_idx];
+            }
+            widx++;
+        }
+    }
+    ctx->merged_count = widx;
+    ctx->hunks[h_idx].applied = 0;
+    return 0;
 }
 
 const char *merge_ctx_local_line(const merge_ctx_t *ctx, int l) {
@@ -125,102 +284,6 @@ const char *merge_ctx_merged_line(const merge_ctx_t *ctx, int l) {
     return (l >= 0 && l < ctx->merged_count) ? ctx->merged_lines[l] : "";
 }
 
-int merge_ctx_conflict_check(const merge_ctx_t *ctx, int l) {
-    const char *unused = NULL;
-
-    if (!ctx || l < 0 || l >= MAX_LINES) return 1;
-
-    return resolve_clean_line(ctx, l, &unused);
-}
-
-int merge_ctx_auto_line(merge_ctx_t *ctx, int l) {
-    if (!ctx || l < 0 || l >= MAX_LINES ||
-        ctx->line_states[l] != STATE_UNMERGED) {
-        return 0;
-    }
-
-    const char *winner = NULL;
-
-    if (resolve_clean_line(ctx, l, &winner) == 0) {
-        if (winner) add_merged_line(ctx, winner, l);
-
-        ctx->line_states[l] = STATE_MERGED_CLEAN;
-        return 0;
-    }
-
-    return 1;
-}
-
-void merge_ctx_action(merge_ctx_t *ctx, const merge_defs *def) {
-    if (!ctx || !def) return;
-
-    int l = def->line;
-
-    if (l < 0 || l >= MAX_LINES ||
-        ctx->line_states[l] != STATE_UNMERGED) {
-        return;
-    }
-
-    switch ((action)def->diff) {
-        case ACCEPT_INCOMING:
-            if (l < ctx->remote_count) {
-                add_merged_line(ctx, ctx->remote_lines[l], l);
-            }
-            ctx->line_states[l] = STATE_ACCEPT_INCOMING;
-            break;
-
-        case REJECT_INCOMING:
-            if (l < ctx->local_count) {
-                add_merged_line(ctx, ctx->local_lines[l], l);
-            }
-            ctx->line_states[l] = STATE_REJECT_INCOMING;
-            break;
-
-        case ACCEPT_BOTH:
-            if (l < ctx->local_count) {
-                add_merged_line(ctx, ctx->local_lines[l], l);
-            }
-
-            if (l < ctx->remote_count) {
-                add_merged_line(ctx, ctx->remote_lines[l], l);
-            }
-
-            ctx->line_states[l] = STATE_ACCEPT_BOTH;
-            break;
-
-        default:
-            break;
-    }
-}
-
-int merge_ctx_revert(merge_ctx_t *ctx, int l) {
-    if (!ctx || l < 0 || l >= MAX_LINES ||
-        ctx->line_states[l] == STATE_UNMERGED) {
-        return -1;
-    }
-
-    int widx = 0;
-
-    for (int read_idx = 0; read_idx < ctx->merged_count; read_idx++) {
-        if (ctx->merged_source_line[read_idx] != l) {
-            if (widx != read_idx) {
-                memcpy(ctx->merged_lines[widx],
-                       ctx->merged_lines[read_idx], MAX_LEN);
-
-                ctx->merged_source_line[widx] =
-                    ctx->merged_source_line[read_idx];
-            }
-
-            widx++;
-        }
-    }
-
-    ctx->merged_count = widx;
-    ctx->line_states[l] = STATE_UNMERGED;
-
-    return 0;
-}
-
 int merge_auto(const char *base_path, const char *local_path,
                const char *remote_path, const char *out_path) {
     merge_ctx_t *ctx = calloc(1, sizeof(*ctx));
@@ -231,17 +294,14 @@ int merge_auto(const char *base_path, const char *local_path,
         return -1;
     }
 
-    int tot = merge_ctx_total_lines(ctx);
-
-    for (int l = 0; l < tot; l++) {
-        if (merge_ctx_auto_line(ctx, l) != 0) {
+    for (int h = 0; h < ctx->hunk_count; h++) {
+        if (merge_ctx_auto_hunk(ctx, h) != 0) {
             free(ctx);
-            return 1; // Conflict found
+            return 1;
         }
     }
 
     int rc = merge_ctx_save(ctx, out_path);
-
     free(ctx);
     return (rc == 0) ? 0 : -1;
 }
