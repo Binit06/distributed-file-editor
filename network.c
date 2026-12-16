@@ -608,7 +608,7 @@ static void handle_vote(node_ctx_t *ctx, const char *sender_ip, const uint8_t *p
     }
 
     size_t total = ctx->peer_count + 1;
-    size_t majority = (total > 2) + 1;
+    size_t majority = (total / 2) + 1;
     if (yes >= majority) {
         ctx->cons.active = 0;
         ctx->cons.proposing = 0;
