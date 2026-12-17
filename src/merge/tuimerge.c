@@ -1,5 +1,5 @@
-#include "tuimerge.h"
-#include "merge.h"
+#include "weave/tuimerge.h"
+#include "weave/merge.h"
 
 #include <ncurses.h>
 #include <stdio.h>

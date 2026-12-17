@@ -1,4 +1,4 @@
-#include "workspace.h"
+#include "weave/workspace.h"
 
 #include <errno.h>
 #include <libgen.h>

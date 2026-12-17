@@ -28,10 +28,10 @@
 // a consensus works as the current version number is sent so that everyone can agree upon the same as a TCP request
 // once the majority of people have decide a version as there latest and agreed on the consensus
 // every node must update there consensus.ext.version by asking other nodes for the latest file versions allowing every other content to be updates as well
-#include "node.h"
-#include "ipc.h"
-#include "network.h"
-#include "workspace.h"
+#include "weave/node.h"
+#include "weave/ipc.h"
+#include "weave/network.h"
+#include "weave/workspace.h"
 
 #include <errno.h>
 #include <poll.h>

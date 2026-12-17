@@ -1,4 +1,4 @@
-#include "merge.h"
+#include "weave/merge.h"
 
 #include <stddef.h>
 #include <stdint.h>

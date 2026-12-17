@@ -1,6 +1,6 @@
-#include "network.h"
-#include "merge.h"
-#include "workspace.h"
+#include "weave/network.h"
+#include "weave/merge.h"
+#include "weave/workspace.h"
 
 #include <netinet/in.h>
 #include <stddef.h>

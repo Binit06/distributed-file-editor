@@ -1,7 +1,7 @@
-#include "ipc.h"
-#include "node.h"
-#include "tuimerge.h"
-#include "workspace.h"
+#include "weave/ipc.h"
+#include "weave/node.h"
+#include "weave/tuimerge.h"
+#include "weave/workspace.h"
 
 #include <stddef.h>
 #include <stdio.h>
